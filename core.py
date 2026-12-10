@@ -43,7 +43,7 @@ def flash_attention_fwd(
     manual_schedule=False,
     return_lse=False,
     pretransposed_v=False,
-    keep_q_in_l0=False,
+    keep_q_in_l0=None,
 ):
     tiling = tiling or FwdTiling()
 
@@ -74,6 +74,13 @@ def flash_attention_fwd(
         assert (q_len, kv_len) == (4096, 4096), "Pretransposed V is only enabled for 4096×4096."
         assert not manual_schedule and not return_lse, "Pretransposed V requires the automatic forward schedule."
     v_shape = (D, kv_len) if pretransposed_v else (kv_len, D)
+    if keep_q_in_l0 is None:
+        keep_q_in_l0 = (
+            isinstance(q_len, int)
+            and isinstance(kv_len, int)
+            and (q_len, kv_len) == (4096, 4096)
+            and not (manual_schedule or return_lse or pretransposed_v)
+        )
     if keep_q_in_l0:
         assert isinstance(q_len, int) and isinstance(kv_len, int), "Resident Q requires static lengths."
         assert (q_len, kv_len) == (4096, 4096), "Resident Q is only enabled for 4096×4096."

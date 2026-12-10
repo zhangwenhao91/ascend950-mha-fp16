@@ -191,7 +191,7 @@ def analyze(trace, raw, k_lines, v_lines):
 def worker(raw):
     from test_mha_fp16 import compile_mha, make_inputs, torch
 
-    kernel = compile_mha(dynamic=False, symbol=SYMBOL, compile_flags=["-g"])
+    kernel = compile_mha(dynamic=False, symbol=SYMBOL, compile_flags=["-g"], keep_q_in_l0=False)
     (raw / "tl_kernel.asc").write_text(kernel.get_kernel_source(), encoding="utf-8")
     torch.manual_seed(42)
     inputs = make_inputs(4096, 4096)

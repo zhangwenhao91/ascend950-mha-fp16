@@ -17,12 +17,12 @@ ERROR_LIMIT = 0.05
 
 
 def compile_baseline(dynamic, symbol=None):
-    return compile_mha(dynamic, symbol=symbol)
+    return compile_mha(dynamic, symbol=symbol, keep_q_in_l0=False)
 
 
 def compile_mha(
     dynamic, *, tiling: FwdTiling | None = None, symbol=None, compile_flags=None,
-    pretransposed_v=False, keep_q_in_l0=False,
+    pretransposed_v=False, keep_q_in_l0=None,
 ):
     if dynamic:
         q_len, kv_len = T.dynamic("q_len"), T.dynamic("kv_len")
@@ -68,10 +68,10 @@ def check_output(actual, expected, q_len, label):
     print(f"PASS {summary}", flush=True)
 
 
-def run_cases(dynamic, benchmark=False):
+def run_cases(dynamic, benchmark=False, *, baseline=False):
     mode = "dynamic" if dynamic else "static"
     shapes = DYNAMIC_SHAPES if dynamic else STATIC_SHAPES
-    kernel = compile_baseline(dynamic)
+    kernel = compile_baseline(dynamic) if baseline else compile_mha(dynamic)
     torch.manual_seed(42)
     for q_len, kv_len in shapes:
         q, k, v = make_inputs(q_len, kv_len)
@@ -89,7 +89,8 @@ def run_cases(dynamic, benchmark=False):
                 _n_warmup=30,
                 _n_repeat=500,
             )
-            print(f"BASELINE {case} latency_us={profile.dur_us:.3f}", flush=True)
+            label = "BASELINE" if baseline else "DEFAULT"
+            print(f"{label} {case} latency_us={profile.dur_us:.3f}", flush=True)
 
 
 @pytest.mark.parametrize("dynamic", [False, True], ids=["static", "dynamic"])
@@ -100,6 +101,7 @@ def test_mha_fp16(dynamic):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--benchmark", action="store_true", help="time each case after its correctness check")
+    parser.add_argument("--baseline", action="store_true", help="use the original three-stage path")
     args = parser.parse_args()
-    run_cases(dynamic=False, benchmark=args.benchmark)
-    run_cases(dynamic=True, benchmark=args.benchmark)
+    run_cases(dynamic=False, benchmark=args.benchmark, baseline=args.baseline)
+    run_cases(dynamic=True, benchmark=args.benchmark, baseline=args.baseline)

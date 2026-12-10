@@ -80,3 +80,11 @@ python compare_mha_q_residency.py
 ```
 
 候选把 Q 从 L1 搬到 L0A 的操作移到 KV 循环之前。每个 Q 块只发出一次该搬运，供后续 32 个 KV 块复用。沿用原始 Q/K/V 布局和三级流水线。脚本先对照 SDPA，再交替跑 8 对 AB/BA 设备计时。实际 L0 分配、同步和收益待真机验证。
+
+常规静态 4096×4096 的默认构建启用 Q 驻留。可通过 `keep_q_in_l0=False` 或 `python test_mha_fp16.py --baseline --benchmark` 复测原三级基线。
+
+```bash
+python compare_mha_defaults.py
+```
+
+该脚本在静态 4096×4096 和三个动态用例上用相同输入分别校验基线与默认构建。八项 SDPA 校验通过后，每组交替跑 8 对 AB/BA 设备计时。末尾逐组报告配对中位延迟变化。静态要求至少降低 2%，动态允许最多增加 2%。任何一组超出门槛时退出码为 1。

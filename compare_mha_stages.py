@@ -39,6 +39,7 @@ def compare(baseline, candidate, measure, pairs, *, labels=("baseline_3stage", "
         f"paired_median_latency_reduction_pct={paired_reduction:.2f}",
         flush=True,
     )
+    return paired_reduction
 
 
 def main():
