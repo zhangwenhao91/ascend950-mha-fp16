@@ -23,7 +23,7 @@ def compile_baseline(dynamic, symbol=None):
 def compile_mha(
     dynamic, *, tiling: FwdTiling | None = None, symbol=None, compile_flags=None,
     pretransposed_v=False, keep_q_in_l0=None, load_v_before_softmax=False, fused_softmax_rows=False,
-    double_buffer_p=False,
+    double_buffer_p=False, p_buffer_versions=None,
 ):
     if dynamic:
         q_len, kv_len = T.dynamic("q_len"), T.dynamic("kv_len")
@@ -35,6 +35,7 @@ def compile_mha(
         load_v_before_softmax=load_v_before_softmax,
         fused_softmax_rows=fused_softmax_rows,
         double_buffer_p=double_buffer_p,
+        p_buffer_versions=p_buffer_versions,
     )
     if symbol is not None:
         program = program.with_attr("global_symbol", symbol)

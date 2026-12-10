@@ -47,6 +47,7 @@ def flash_attention_fwd(
     load_v_before_softmax=False,
     fused_softmax_rows=False,
     double_buffer_p=False,
+    p_buffer_versions=None,
 ):
     tiling = tiling or FwdTiling()
 
@@ -92,9 +93,12 @@ def flash_attention_fwd(
         assert keep_q_in_l0 and not (pretransposed_v or load_v_before_softmax), (
             "Fused softmax requires the resident-Q baseline schedule."
         )
-    if double_buffer_p:
+    if p_buffer_versions is None and double_buffer_p:
+        p_buffer_versions = 2
+    if p_buffer_versions is not None:
+        assert p_buffer_versions in (2, 3), "Expected two or three probability buffers."
         assert keep_q_in_l0 and not (pretransposed_v or load_v_before_softmax or fused_softmax_rows), (
-            "Double-buffered probabilities require the resident-Q baseline schedule."
+            "Probability multibuffering requires the resident-Q baseline schedule."
         )
     if load_v_before_softmax:
         assert keep_q_in_l0 and not pretransposed_v, "Early V load requires resident Q and the original V layout."
@@ -429,12 +433,12 @@ def flash_attention_fwd(
                 alpha_ub = T.alloc_shared((ROWS,), accum_dtype)
                 old_m_ub = T.alloc_shared((ROWS,), accum_dtype)
                 row_sum_ub = T.alloc_shared((ROWS,), accum_dtype)
-                if double_buffer_p:
+                if p_buffer_versions is not None:
                     T.annotate_buffer_versions(
                         {
                             K_shared: 3,
                             V_shared: 3,
-                            P_shared: 2,
+                            P_shared: p_buffer_versions,
                             qk_acc_l0c: 2,
                             pv_acc_l0c: 2,
                             S_ub: 3,
