@@ -103,3 +103,11 @@ python compare_mha_defaults.py
 ```
 
 校验通过后，每组使用 `msprof_detail` 交替跑 8 对 AB/BA，每次测量预热 30 次、重复 500 次。任何一组超出性能门槛时，脚本返回退出码 1。
+
+### 提前搬运 V 的对照实验
+
+```bash
+python compare_mha_early_v.py
+```
+
+两版均启用 Q 驻留 L0A，使用原始 FP16 输入布局和三级调度。候选把当前 KV 块的 V 搬运移到 QK 之后、softmax 之前，测试 V 搬运能否与 softmax 取得更多重叠。SDPA 校验通过后，脚本默认测 8 对 AB/BA，每次预热 30 次、重复 500 次。实际设备指令顺序和性能待真机确认。

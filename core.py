@@ -44,6 +44,7 @@ def flash_attention_fwd(
     return_lse=False,
     pretransposed_v=False,
     keep_q_in_l0=None,
+    load_v_before_softmax=False,
 ):
     tiling = tiling or FwdTiling()
 
@@ -85,6 +86,8 @@ def flash_attention_fwd(
         assert isinstance(q_len, int) and isinstance(kv_len, int), "Resident Q requires static lengths."
         assert (q_len, kv_len) == (4096, 4096), "Resident Q is only enabled for 4096×4096."
         assert not manual_schedule and not return_lse, "Resident Q requires the automatic forward schedule."
+    if load_v_before_softmax:
+        assert keep_q_in_l0 and not pretransposed_v, "Early V load requires resident Q and the original V layout."
 
     # Ascend copies clamp GM tails and zero-pad partial L1 tiles.
     NUM_M_TILES = (q_len + BR - 1) // BR
@@ -203,11 +206,14 @@ def flash_attention_fwd(
         T.dual_copy(P_nz_ub[0:ROWS, 0:BC], P_shared[0:BR, 0:BC])
 
     @T.macro
-    def pv(kv, V, P_shared, V_shared, pv_a_l0, pv_b_l0, pv_acc_l0c, O_tmp_ub):
+    def load_v(kv, V, V_shared):
         if pretransposed_v:
             T.copy(V[0:D, kv * BC : (kv + 1) * BC], V_shared[0:D, 0:BC])
         else:
             T.copy(V[kv * BC : (kv + 1) * BC, 0:D], V_shared[0:D, 0:BC], transpose=True)
+
+    @T.macro
+    def pv(P_shared, V_shared, pv_a_l0, pv_b_l0, pv_acc_l0c, O_tmp_ub):
         T.copy(P_shared[0:BR, 0:BC], pv_a_l0)
         T.copy(V_shared[0:D, 0:BC], pv_b_l0)
         T.gemm(pv_a_l0, pv_b_l0, pv_acc_l0c, transpose_B=True, clear_accum=True)
@@ -251,9 +257,13 @@ def flash_attention_fwd(
         row_sum_ub,
     ):
         qk(kv, K, Q_shared, K_shared, qk_a_l0, qk_b_l0, qk_acc_l0c, S_ub)
+        if load_v_before_softmax:
+            load_v(kv, V, V_shared)
         softmax(S_ub, P_nz_ub, m_ub, l_ub, alpha_ub, old_m_ub, row_sum_ub)
         pack_p(P_nz_ub, P_shared)
-        pv(kv, V, P_shared, V_shared, pv_a_l0, pv_b_l0, pv_acc_l0c, O_tmp_ub)
+        if not load_v_before_softmax:
+            load_v(kv, V, V_shared)
+        pv(P_shared, V_shared, pv_a_l0, pv_b_l0, pv_acc_l0c, O_tmp_ub)
         accumulate_output(O_tmp_ub, O_ub, alpha_ub)
 
     @T.macro
