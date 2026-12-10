@@ -1,9 +1,11 @@
 """Measure tagged Cube dependency-wait and MMAD windows for P2 and P3."""
 
 import argparse
+import ast
 from collections import Counter, defaultdict
 import json
 import math
+import operator
 from pathlib import Path
 import re
 import shutil
@@ -27,6 +29,49 @@ READY_REGIONS = {31: ("P", "readiness_wait"), 32: ("V", "readiness_wait")}
 MTE1_TRACK = re.compile(r"(?<![A-Z0-9])MTE1(?![A-Z0-9])")
 
 
+def event_slots(expression):
+    """Evaluate generated ping-pong flag expressions over a full tile loop."""
+    operators = {
+        ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul,
+        ast.Mod: operator.mod, ast.BitAnd: operator.and_, ast.BitOr: operator.or_,
+    }
+
+    def evaluate(node, tick):
+        if isinstance(node, ast.Constant) and type(node.value) is int:
+            return node.value
+        if isinstance(node, ast.Name):
+            return tick
+        if isinstance(node, ast.BinOp) and type(node.op) in operators:
+            return operators[type(node.op)](evaluate(node.left, tick), evaluate(node.right, tick))
+        raise ValueError("Unsupported generated synchronization flag expression")
+
+    try:
+        tree = ast.parse(expression, mode="eval")
+        if len({node.id for node in ast.walk(tree) if isinstance(node, ast.Name)}) > 1:
+            return None
+        return frozenset(evaluate(tree.body, tick) for tick in range(KV_TILES))
+    except (SyntaxError, ValueError, ZeroDivisionError):
+        return None
+
+
+def probability_ready_slots(lines):
+    slots = set()
+    for index, line in enumerate(lines):
+        if not line.strip().startswith("asc_copy_ub2l1("):
+            continue
+        for following in lines[index + 1:]:
+            statement = following.strip()
+            if not statement.startswith(("asc_sync_notify(", "asc_sync_intra_arrive(")):
+                break
+            if statement.startswith("asc_sync_intra_arrive("):
+                pipe, flag = operands(statement)
+                if pipe == "PIPE_MTE3":
+                    flags = event_slots(flag)
+                    if flags:
+                        slots.add(flags)
+    return slots
+
+
 def instrument_pv_ready(source):
     lines = source.splitlines()
     _, sites, _ = inspect_source(lines, set(), set())
@@ -34,6 +79,7 @@ def instrument_pv_ready(source):
     if len(pv) != 1:
         raise ValueError("Expected one identifiable PV MMAD")
     _, p_operand, v_operand, *_ = operands(lines[pv[0] - 1])
+    p_ready_slots = probability_ready_slots(lines)
     tagged = {}
     for name, opcode, dst, tag in (
         ("P", "asc_copy_l12l0a(", p_operand, 31),
@@ -53,13 +99,7 @@ def instrument_pv_ready(source):
                 break
             args = operands(line)
             if name == "P" and line.startswith("asc_sync_intra_wait(") and args[0] == "PIPE_MTE1":
-                producers = [
-                    j for j in range(1, len(lines))
-                    if lines[j].strip().startswith("asc_sync_intra_arrive(")
-                    and operands(lines[j]) == ["PIPE_MTE3", args[1]]
-                    and lines[j - 1].strip().startswith("asc_copy_ub2l1(")
-                ]
-                if not producers:
+                if event_slots(args[1]) not in p_ready_slots:
                     break
             elif name == "V" and line.startswith("asc_sync_wait(") and args[:2] == ["PIPE_MTE2", "PIPE_MTE1"]:
                 if not any(
