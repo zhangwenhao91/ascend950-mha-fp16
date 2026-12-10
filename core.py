@@ -48,6 +48,7 @@ def flash_attention_fwd(
     fused_softmax_rows=False,
     double_buffer_p=False,
     p_buffer_versions=None,
+    p_ub_versions=2,
 ):
     tiling = tiling or FwdTiling()
 
@@ -95,6 +96,10 @@ def flash_attention_fwd(
         )
     if p_buffer_versions is None and double_buffer_p:
         p_buffer_versions = 2
+    if p_ub_versions != 2:
+        assert p_ub_versions == 3 and p_buffer_versions == 2, (
+            "Three UB probability buffers require two L1 probability buffers."
+        )
     if p_buffer_versions is not None:
         assert p_buffer_versions in (2, 3), "Expected two or three probability buffers."
         assert keep_q_in_l0 and not (pretransposed_v or load_v_before_softmax or fused_softmax_rows), (
@@ -442,7 +447,7 @@ def flash_attention_fwd(
                             qk_acc_l0c: 2,
                             pv_acc_l0c: 2,
                             S_ub: 3,
-                            P_nz_ub: 2,
+                            P_nz_ub: p_ub_versions,
                             alpha_ub: 3,
                             O_tmp_ub: 2,
                         }

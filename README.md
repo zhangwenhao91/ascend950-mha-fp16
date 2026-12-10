@@ -172,6 +172,14 @@ trace 缺少源码帧时，查看各自的 `raw/cube_wait_mapping.json`。如果
 
 脱敏结果写入 `local-profile-cube-waits/summary.json`，仅含计数、状态和各阶段等待区间的轨道中位数及最大值。根据两份采集各自的覆盖率和截断标记解读差异。源码、PC 和原始 trace 留在本地。脚本可在无 NPU 的 Python 环境运行。
 
+### P2 的 UB 概率块三缓冲实验
+
+```bash
+python compare_mha_p_ub_depth.py
+```
+
+对照组和候选均使用两个 L1 概率槽，候选把 UB 概率槽从两个增加到三个。脚本先检查两份无标记生成代码的 UB/L1 槽位和交接同步，并在本地 `local-profile-p-ub-audit-*` 目录保存源码与交接条件、等待和通知的对照。能确认槽位和交接后，脚本校验 SDPA，再运行 8 对 AB/BA。若当前编译器生成的地址表达式无法识别，脚本在计时前退出并保留源码供核对。
+
 ### 用 Cube 阶段标记对照 P2/P3
 
 ```bash
