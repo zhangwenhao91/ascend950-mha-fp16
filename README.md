@@ -202,7 +202,9 @@ python compare_mha_q_tile.py
 python compare_mha_split_kv.py
 ```
 
-参考 CANN FlashAttention 的跨核分段与归约设计。在静态 4096×4096 上，两版均使用 128×128 分块和 P2。候选让每个 Q 块的两组 KV 区间各自处理 16 个 KV 块，总共启动 64 个逻辑工作组，并按每行的 log-sum-exp 在 NPU 上合并 FP32 部分结果。额外中间输出约 4 MiB。等长、非因果的 Q 块工作量相同，这里测试拆分能否缩短单工作组的依赖链并改善并行，收益需覆盖额外归约开销。 [CANN FlashAttention 负载均衡设计](https://gitcode.com/gitcode_lijd/ops-transformer/blob/ci/attention/flash_attn/README.md)
+这是固定全量 Split-KV 的对照实验。两版均使用 128×128 分块和 P2。候选把每个 Q 块划为两个各含 16 个 KV 块的任务，总共 64 个逻辑工作组，并用每行的 log-sum-exp 合并 FP32 部分结果，中间输出约 4 MiB。
+
+CANN SectionStreamK 优先分配整 batch 和整行，配额边界落在行内时才按 KV 块切分，并仅为跨核行生成合并任务。当前静态 4096×4096 有 32 个等成本的 Q 块。如果可用 AIC 为 32 个，P2 的整块映射已经均衡，该策略会保留全部完整 Q 块。 [CANN FlashAttention 负载均衡设计](https://gitcode.com/gitcode_lijd/ops-transformer/blob/ci/attention/flash_attn/README.md#4-负载均衡sectionstreamk)
 
 脚本先用 SDPA 校验完整输出，再跑 8 对无标记 AB/BA。两版都使用同步墙钟计时，候选的 PyTorch NPU 合并在计时范围内。2% 门槛按本轮配对端到端延迟计算。
 
