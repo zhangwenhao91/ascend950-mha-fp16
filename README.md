@@ -159,3 +159,15 @@ python diagnose_static_overlap.py --p-buffers 3 --output local-profile-p3
 ```
 
 两次采集使用相同的指令时间线设置。各自的 `summary.json` 会报告采样轨道上显式等待指令的区间并集，并给出有观测值的轨道数、中位数和最大值。空值表示该管线未观测到等待指令。该数据受采样覆盖和流水重叠影响，按轨道统计，不能相加当作整核等待。K/V 源码待映射时，脚本仍会写出这些统计。生成源码、原始 trace 和日志留在各自的 `raw/`。
+
+已有上述两个采集目录时，可以离线对照 Cube 的 QK/PV 等待。
+
+```bash
+python analyze_cube_waits.py
+```
+
+脚本从生成代码追踪 Q 的 L1 和 L0A 地址，用它识别 QK 的 `asc_mmad`，并检查另一处 MMAD 是否可归为 PV。它只归类紧邻各 MMAD 之前、目的管线为 Cube 的同步等待。若生成代码需要人工复核，可用 `--p2-qk-lines`、`--p2-pv-lines` 和对应的 `--p3-*` 参数指定 MMAD 行号。
+
+trace 缺少源码帧时，查看各自的 `raw/cube_wait_mapping.json`。如果 trace 记录了 PC 且本机有匹配的反汇编或调试行表，可用 `--p2-pc-map`、`--p3-pc-map` 提供本地 JSON 映射，例如 `{"0x1234": 250}` 表示该等待指令 PC 对应生成代码的第 250 行。行号需来自同一构建。缺少证据或映射冲突的事件计入 `unattributed`，其中也可能有其他同步等待。
+
+脱敏结果写入 `local-profile-cube-waits/summary.json`，仅含计数、状态和各阶段等待区间的轨道中位数及最大值。根据两份采集各自的覆盖率和截断标记解读差异。源码、PC 和原始 trace 留在本地。脚本可在无 NPU 的 Python 环境运行。
