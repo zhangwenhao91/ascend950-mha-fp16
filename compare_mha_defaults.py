@@ -1,8 +1,10 @@
-"""Validate and time all four FP16 MHA shapes against the original baseline."""
+"""Validate and time the default PR #42 dispatch on all four FP16 MHA cases."""
 
 import argparse
 
 from compare_mha_stages import compare
+from compare_mha_v_transpose import synchronized_latency_us
+from mha_dispatch import compile_default_mha
 
 
 def main():
@@ -16,17 +18,18 @@ def main():
         DYNAMIC_SHAPES, STATIC_SHAPES, check_output, compile_baseline, compile_mha,
         make_inputs, reference_output, torch,
     )
-    from tilelang.profiler import do_bench
-
     cases = []
     for dynamic, shapes in ((False, STATIC_SHAPES), (True, DYNAMIC_SHAPES)):
-        baseline = compile_baseline(dynamic)
-        default = compile_mha(dynamic)
+        baseline = compile_baseline(dynamic) if dynamic else compile_mha(False, p_buffer_versions=2)
+        default, dispatch = compile_default_mha(dynamic)
         torch.manual_seed(42)
         for q_len, kv_len in shapes:
             mode = "dynamic" if dynamic else "static"
             label = f"{mode} q={q_len} kv={kv_len}"
             inputs = make_inputs(q_len, kv_len)
+            cores, partition = dispatch(inputs[0])
+            route = "pr42_contiguous" if partition else "whole_q"
+            print(f"DISPATCH {label} cube_cores={cores} route={route}", flush=True)
             expected = reference_output(*inputs)
             for variant, kernel in (("baseline", baseline), ("default", default)):
                 actual = kernel(*inputs)
@@ -37,12 +40,11 @@ def main():
     results = []
     for dynamic, label, baseline, default, inputs in cases:
         def latency_us(kernel):
-            profile = do_bench(
-                lambda: kernel(*inputs), backend="msprof_detail", _n_warmup=30, _n_repeat=500,
+            return synchronized_latency_us(
+                lambda: kernel(*inputs), torch.npu.synchronize, warmup=30, repeat=500,
             )
-            return float(profile.dur_us)
 
-        print(f"TIMING {label} backend=msprof_detail warmup=30 repeat=500", flush=True)
+        print(f"TIMING {label} backend=synchronized_host_wall merge=included warmup=30 repeat=500", flush=True)
         reduction = compare(baseline, default, latency_us, args.pairs, labels=("baseline", "default"))
         results.append((dynamic, label, reduction))
 

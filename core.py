@@ -93,8 +93,9 @@ def flash_attention_fwd(
             and not (manual_schedule or return_lse or pretransposed_v)
         )
     if keep_q_in_l0:
-        assert isinstance(q_len, int) and isinstance(kv_len, int), "Resident Q requires static lengths."
-        assert (q_len, kv_len) == (4096, 4096), "Resident Q is only enabled for 4096×4096."
+        if balanced_cores is None:
+            assert isinstance(q_len, int) and isinstance(kv_len, int), "Resident Q requires static lengths."
+            assert (q_len, kv_len) == (4096, 4096), "Resident Q is only enabled for 4096×4096."
         assert not manual_schedule and (not return_lse or split_kv or balance_28 or balanced_cores is not None), "Unsupported resident Q schedule."
     if fused_softmax_rows:
         assert keep_q_in_l0 and not (pretransposed_v or load_v_before_softmax), (
@@ -113,7 +114,7 @@ def flash_attention_fwd(
     if split_kv or balance_28 or balanced_cores is not None:
         assert sum((split_kv, balance_28, balanced_cores is not None)) == 1
         if balanced_cores is not None:
-            assert 1 < balanced_cores < 32 and 32 % balanced_cores != 0
+            assert balanced_cores > 1
         assert return_lse and keep_q_in_l0 and p_buffer_versions == 2 and p_ub_versions == 2
         assert (BR, BC, PIPELINE_STAGES) == (128, 128, 3) and out_dtype == "float32" and num_blocks is None
         assert not (pretransposed_v or load_v_before_softmax or fused_softmax_rows or transpose_v_in_l0)
@@ -551,7 +552,11 @@ def flash_attention_fwd(
     if balanced_cores is not None:
         launch_blocks = balanced_cores
         local_tasks = T.ceildiv(NUM_M_TILES, balanced_cores) + 1
-        partial_rows = (NUM_M_TILES + balanced_cores - 1) * BR
+        partial_rows = (
+            (NUM_M_TILES + balanced_cores - 1) * BR
+            if isinstance(q_len, int)
+            else T.dynamic("partial_rows")
+        )
     total_tasks = NUM_M_TILES * NUM_KV_BLOCKS
 
     @T.prim_func

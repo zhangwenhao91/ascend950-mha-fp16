@@ -78,7 +78,9 @@ def check_output(actual, expected, q_len, label):
 def run_cases(dynamic, benchmark=False, *, baseline=False):
     mode = "dynamic" if dynamic else "static"
     shapes = DYNAMIC_SHAPES if dynamic else STATIC_SHAPES
-    kernel = compile_baseline(dynamic) if baseline else compile_mha(dynamic)
+    from mha_dispatch import compile_default_mha
+
+    kernel = compile_baseline(dynamic) if baseline else compile_default_mha(dynamic)[0]
     torch.manual_seed(42)
     for q_len, kv_len in shapes:
         q, k, v = make_inputs(q_len, kv_len)
@@ -88,16 +90,13 @@ def run_cases(dynamic, benchmark=False, *, baseline=False):
         check_output(actual, reference_output(q, k, v), q_len, case)
 
         if benchmark:
-            from tilelang.profiler import do_bench
+            from compare_mha_v_transpose import synchronized_latency_us
 
-            profile = do_bench(
-                lambda: kernel(q, k, v),
-                backend="msprof_detail",
-                _n_warmup=30,
-                _n_repeat=500,
+            latency = synchronized_latency_us(
+                lambda: kernel(q, k, v), torch.npu.synchronize, warmup=30, repeat=500,
             )
             label = "BASELINE" if baseline else "DEFAULT"
-            print(f"{label} {case} latency_us={profile.dur_us:.3f}", flush=True)
+            print(f"{label} {case} latency_us={latency:.3f}", flush=True)
 
 
 @pytest.mark.parametrize("dynamic", [False, True], ids=["static", "dynamic"])
