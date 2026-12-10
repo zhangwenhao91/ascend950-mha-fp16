@@ -8,6 +8,7 @@ import math
 from pathlib import Path
 import re
 import shutil
+from statistics import median
 import subprocess
 import sys
 
@@ -99,6 +100,7 @@ def analyze(trace, raw, k_lines, v_lines):
     groups.update({name: [] for name in ("K", "V", "unattributed")})
     per_pid = {}
     track_counts = Counter()
+    wait_intervals = {}
     locations = Counter()
     asc_sources = {}
     for path in raw.glob("*.asc"):
@@ -120,6 +122,11 @@ def analyze(trace, raw, k_lines, v_lines):
         pipe = matches[0]
         track_counts[(pipe, track)] += 1
         name = str(event.get("name", "")).upper()
+        if "WAIT" in name:
+            start, length = float(event["ts"]), float(event["dur"])
+            end = start + length
+            if math.isfinite(start) and math.isfinite(end) and end > start:
+                wait_intervals.setdefault((pipe, track), []).append((start, end))
         if SYNC.search(name):
             continue
         if pipe == "CUBE" and not name.startswith(("MMAD", "MMA", "MAD")):
@@ -179,6 +186,19 @@ def analyze(trace, raw, k_lines, v_lines):
             for pipe in PIPES
         },
     }
+    wait_stats = {}
+    for pipe in PIPES:
+        samples = [
+            duration(union(intervals))
+            for (wait_pipe, _), intervals in wait_intervals.items()
+            if wait_pipe == pipe
+        ]
+        wait_stats[pipe] = {
+            "tracks_with_wait_events": len(samples),
+            "median_us": round(median(samples), 6) if samples else None,
+            "max_us": round(max(samples), 6) if samples else None,
+        }
+    summary["observed_wait_instruction_intervals"] = wait_stats
     if not all(groups[pipe] for pipe in PIPES):
         return {**summary, "status": "missing_pipeline_events"}
     cube, vector = union(groups["CUBE"]), union(groups["VECTOR"])
@@ -191,8 +211,6 @@ def analyze(trace, raw, k_lines, v_lines):
         if pid is not None and pipes["MTE2"] and pipes["CUBE"]
     ]
     if same_process:
-        from statistics import median
-
         uncovered = [item["uncovered_transfer_us"] for item in same_process]
         summary["mte2_outside_cube_per_trace_process_us"] = {
             "count": len(uncovered), "median": median(uncovered), "max": max(uncovered),
@@ -205,10 +223,13 @@ def analyze(trace, raw, k_lines, v_lines):
     return summary
 
 
-def worker(raw, resident_q):
+def worker(raw, resident_q, p_buffers):
     from test_mha_fp16 import compile_mha, make_inputs, torch
 
-    kernel = compile_mha(dynamic=False, symbol=SYMBOL, compile_flags=["-g"], keep_q_in_l0=resident_q)
+    kernel = compile_mha(
+        dynamic=False, symbol=SYMBOL, compile_flags=["-g"],
+        keep_q_in_l0=resident_q or p_buffers is not None, p_buffer_versions=p_buffers,
+    )
     (raw / "tl_kernel.asc").write_text(kernel.get_kernel_source(), encoding="utf-8")
     torch.manual_seed(42)
     inputs = make_inputs(4096, 4096)
@@ -222,12 +243,13 @@ def main():
     parser.add_argument("--output", type=Path, default=Path("local-profile-overlap"))
     parser.add_argument("--analyze-only", action="store_true", help="reuse the local raw capture")
     parser.add_argument("--resident-q", action="store_true", help="profile the current resident-Q implementation")
+    parser.add_argument("--p-buffers", type=int, choices=(2, 3), help="profile resident Q with this many probability buffers")
     parser.add_argument("--k-lines", default="", help="reviewed generated source lines for K, e.g. 100,104-106")
     parser.add_argument("--v-lines", default="", help="reviewed generated source lines for V")
     parser.add_argument("--worker", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.worker:
-        worker(args.worker, args.resident_q)
+        worker(args.worker, args.resident_q, args.p_buffers)
         return 0
     try:
         k_lines, v_lines = source_lines(args.k_lines), source_lines(args.v_lines)
@@ -245,6 +267,8 @@ def main():
         output.mkdir(mode=0o700, parents=True, exist_ok=False)
         raw.mkdir(mode=0o700)
         variant = "resident_q" if args.resident_q else "original"
+        if args.p_buffers is not None:
+            variant = f"resident_q_p{args.p_buffers}"
         (raw / "variant.txt").write_text(variant, encoding="utf-8")
         command = [
             msprof, "op", "--aic-metrics=InstrTimeline", "--instr-timeline-pipe=mte2|cube|vector",
@@ -253,6 +277,8 @@ def main():
         ]
         if args.resident_q:
             command.append("--resident-q")
+        if args.p_buffers is not None:
+            command.extend(("--p-buffers", str(args.p_buffers)))
         with (raw / "msprof.log").open("wb") as log:
             result = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, check=False)
         if result.returncode:
@@ -266,7 +292,7 @@ def main():
     variant_file = raw / "variant.txt"
     if variant_file.is_file():
         variant = variant_file.read_text(encoding="utf-8").strip()
-        if variant in ("resident_q", "original"):
+        if variant in ("resident_q", "original", "resident_q_p2", "resident_q_p3"):
             summary["variant"] = variant
     (output / "summary.json").write_text(json.dumps(summary, indent=2, allow_nan=False) + "\n", encoding="utf-8")
     print(f"{summary['status']}: summary.json written in the output directory")

@@ -150,3 +150,12 @@ python compare_mha_p_buffer_depth.py
 ```
 
 对照组使用两个 L1 概率缓冲，候选使用三个，增加 32 KiB L1 占用。实验检验第三个概率块能否延后缓冲复用，减少 Vector 写回与 Cube 消费之间的等待。脚本校验两版的 SDPA 输出，通过后执行 8 对 AB/BA。计时以双缓冲为参照，延用 2% 降幅门槛。
+
+两版均通过 SDPA 校验。三缓冲在 8 对真机计时中均更慢，配对中位延迟增加 2.97%。双缓冲和三缓冲的中位延迟分别为 52.279 µs 和 53.848 µs。
+
+```bash
+python diagnose_static_overlap.py --p-buffers 2 --output local-profile-p2
+python diagnose_static_overlap.py --p-buffers 3 --output local-profile-p3
+```
+
+两次采集使用相同的指令时间线设置。各自的 `summary.json` 会报告采样轨道上显式等待指令的区间并集，并给出有观测值的轨道数、中位数和最大值。空值表示该管线未观测到等待指令。该数据受采样覆盖和流水重叠影响，按轨道统计，不能相加当作整核等待。K/V 源码待映射时，脚本仍会写出这些统计。生成源码、原始 trace 和日志留在各自的 `raw/`。
