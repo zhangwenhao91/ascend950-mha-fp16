@@ -59,6 +59,8 @@ def flash_attention_fwd(
     BC = tiling.block_kv
     PIPELINE_STAGES = tiling.num_stages
     ROWS = BR // 2
+    row_state_mask = "PAT_VL32" if ROWS == 32 else "PAT_ALL"
+    row_state_storage = max(ROWS, 64)
     VL = 64  # Ascend fp32 SIMD lane count
     D = head_dim
     dtype = "float16"
@@ -105,6 +107,9 @@ def flash_attention_fwd(
         assert p_buffer_versions == 2 and p_ub_versions == 2, "V copy experiment requires P2."
         assert not (pretransposed_v or load_v_before_softmax or fused_softmax_rows)
     v_l1_shape = (BC, D) if transpose_v_in_l0 else (D, BC)
+    if BR == 64:
+        assert p_buffer_versions == 2 and p_ub_versions == 2 and keep_q_in_l0
+        assert not (pretransposed_v or load_v_before_softmax or fused_softmax_rows or transpose_v_in_l0)
     if p_buffer_versions is not None:
         assert p_buffer_versions in (2, 3), "Expected two or three probability buffers."
         assert keep_q_in_l0 and not (pretransposed_v or load_v_before_softmax or fused_softmax_rows), (
@@ -153,7 +158,8 @@ def flash_attention_fwd(
                 "float16",
             )
 
-            S.vsts(old_m_ub[0], S.vld(m_ub[0], "NORM"), softmax_full, "NORM_B32")
+            state_mask = S.pset(32, row_state_mask) if ROWS == 32 else softmax_full
+            S.vsts(old_m_ub[0], S.vld(m_ub[0], "NORM"), state_mask, "NORM_B32")
 
             if not fused_softmax_rows:
                 for r in range(0, ROWS, 2):
@@ -172,8 +178,8 @@ def flash_attention_fwd(
                     S.vsts(m_ub[r + 1], max1, softmax_one, "ONEPT_B32")
 
                 S.mem_bar("VST_VLD")
-                merged_max = S.vmax(S.vld(m_ub[0], "NORM"), S.vld(old_m_ub[0], "NORM"), softmax_full)
-                S.vsts(m_ub[0], merged_max, softmax_full, "NORM_B32")
+                merged_max = S.vmax(S.vld(m_ub[0], "NORM"), S.vld(old_m_ub[0], "NORM"), state_mask)
+                S.vsts(m_ub[0], merged_max, state_mask, "NORM_B32")
                 S.mem_bar("VST_VLD")
 
             for r in range(0, ROWS, 2):
@@ -234,11 +240,11 @@ def flash_attention_fwd(
                 )
 
             S.mem_bar("VST_VLD")
-            alpha_reg = S.vexpdif(S.vld(old_m_ub[0], "NORM"), S.vld(m_ub[0], "NORM"), softmax_full)
-            S.vsts(alpha_ub[0], alpha_reg, softmax_full, "NORM_B32")
-            l_scaled = S.vmul(S.vld(l_ub[0], "NORM"), alpha_reg, softmax_full)
-            l_updated = S.vadd(l_scaled, S.vld(row_sum_ub[0], "NORM"), softmax_full)
-            S.vsts(l_ub[0], l_updated, softmax_full, "NORM_B32")
+            alpha_reg = S.vexpdif(S.vld(old_m_ub[0], "NORM"), S.vld(m_ub[0], "NORM"), state_mask)
+            S.vsts(alpha_ub[0], alpha_reg, state_mask, "NORM_B32")
+            l_scaled = S.vmul(S.vld(l_ub[0], "NORM"), alpha_reg, state_mask)
+            l_updated = S.vadd(l_scaled, S.vld(row_sum_ub[0], "NORM"), state_mask)
+            S.vsts(l_ub[0], l_updated, state_mask, "NORM_B32")
 
     @T.macro
     def pack_p(P_nz_ub, P_shared):
@@ -443,11 +449,11 @@ def flash_attention_fwd(
                 T.annotate_layout({P_nz_ub: make_ascend_compact_nz_layout(P_nz_ub)})
                 O_tmp_ub = T.alloc_shared((ROWS, D), accum_dtype)
                 O_ub = T.alloc_shared((ROWS, D), accum_dtype)
-                m_ub = T.alloc_shared((ROWS,), accum_dtype)
-                l_ub = T.alloc_shared((ROWS,), accum_dtype)
-                alpha_ub = T.alloc_shared((ROWS,), accum_dtype)
-                old_m_ub = T.alloc_shared((ROWS,), accum_dtype)
-                row_sum_ub = T.alloc_shared((ROWS,), accum_dtype)
+                m_ub = T.alloc_shared((row_state_storage,), accum_dtype)
+                l_ub = T.alloc_shared((row_state_storage,), accum_dtype)
+                alpha_ub = T.alloc_shared((row_state_storage,), accum_dtype)
+                old_m_ub = T.alloc_shared((row_state_storage,), accum_dtype)
+                row_sum_ub = T.alloc_shared((row_state_storage,), accum_dtype)
                 if p_buffer_versions is not None:
                     T.annotate_buffer_versions(
                         {
