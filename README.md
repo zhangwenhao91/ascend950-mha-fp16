@@ -171,3 +171,13 @@ python analyze_cube_waits.py
 trace 缺少源码帧时，查看各自的 `raw/cube_wait_mapping.json`。如果 trace 记录了 PC 且本机有匹配的反汇编或调试行表，可用 `--p2-pc-map`、`--p3-pc-map` 提供本地 JSON 映射，例如 `{"0x1234": 250}` 表示该等待指令 PC 对应生成代码的第 250 行。行号需来自同一构建。缺少证据或映射冲突的事件计入 `unattributed`，其中也可能有其他同步等待。
 
 脱敏结果写入 `local-profile-cube-waits/summary.json`，仅含计数、状态和各阶段等待区间的轨道中位数及最大值。根据两份采集各自的覆盖率和截断标记解读差异。源码、PC 和原始 trace 留在本地。脚本可在无 NPU 的 Python 环境运行。
+
+### 用 Cube 阶段标记对照 P2/P3
+
+```bash
+python diagnose_cube_stages.py
+```
+
+在支持 `msprof op --aic-metrics=Default,PipeTimeline` 和 `bisheng::cce::mark_stamp<PIPE_M>` 的 Ascend 950 环境运行。脚本分别启动 P2 和 P3 的诊断构建，通过 TileLang 设备源码回调在 AIC 段中放置标记。每个 QK/PV 阶段有两个区间，分别围绕紧邻 MMAD 的 Cube 依赖等待指令和 MMAD 指令。区间长度包含标记和指令发射的开销。更早的等待以及其他管线的等待不在这些区间内。
+
+摘要位于 `local-profile-cube-stages/summary.json`，包含每类区间的观测数量、完整 Cube 轨道数、每条完整轨道的 32 个 KV 块合计耗时的中位数和最大值，以及 P3 相对 P2 的中位数差。任何一类区间少于或多于 32 个的轨道均排除在耗时汇总之外。原始 trace、插桩源码和日志保存在 `raw/p2/` 和 `raw/p3/`。正式性能比较继续使用 `compare_mha_p_buffer_depth.py`。
