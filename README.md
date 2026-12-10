@@ -59,3 +59,16 @@ python diagnose_static_overlap.py --analyze-only --k-lines 100,104-106 --v-lines
 `summary.json` 中的 `uncovered_transfer_us` 是观察到的搬运区间并集减去与 Cube/Vector 活跃区间并集的交集。`all_mte2_observed` 还可能包含 Q 和其他 MTE2 搬运。`source_attributed_kv_observed` 只计入确认归属的 K/V 指令。统计使用采样轨道的共同时间轴，计算覆盖可来自不同核；暴露时间不能解释为同一核的依赖等待、整卡临界路径或可兑现的加速。若检测到指令上限或截断，`possible_truncation` 会标记为真，结果只描述捕获片段。
 
 脚本无上传步骤。需要分享时，仅审核和分享 `local-profile-overlap/summary.json`。缺失管线、待映射或检测到截断时，脚本会写出已有摘要并返回非零退出码。采集流程待真机验证。
+
+## 静态 4096×4096 的 V 预转置对照
+
+```bash
+python compare_mha_v_transpose.py
+```
+
+候选读取连续的 `[D, KV]` V 张量，直接将每个 KV 分块搬入原有的 `[D, block_kv]` L1 缓冲。K 路径、分块和三级流水线沿用基线。两版用同一份逻辑 Q/K/V 输入校验 PyTorch SDPA，候选的预转置和调用内转置两条路径都通过后才开始计时。
+
+- `KERNEL_ONLY` 使用 `msprof_detail` 测设备内核延迟。候选使用提前准备好的 V，转置不计入该段。
+- `END_TO_END` 使用逐调用同步的主机墙钟计时。两版均计入调用与同步，候选每次还会执行 `V.transpose(0, 1).contiguous()`，费用包含分配、拷贝和转置。该段模拟每次调用都需要转置 V 的场景。比较同一段内两版的配对加速比。
+
+两个计时段各自按 AB/BA 顺序执行，默认各 8 对，每次测量预热 30 次、重复 500 次。可通过 `--pairs`、`--warmup`、`--repeat` 调整。候选编译、精度和性能待真机验证。

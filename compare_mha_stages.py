@@ -5,7 +5,7 @@ import math
 from statistics import median
 
 
-def compare(baseline, candidate, measure, pairs):
+def compare(baseline, candidate, measure, pairs, *, labels=("baseline_3stage", "candidate_2stage")):
     baseline_samples = []
     candidate_samples = []
     ratios = []
@@ -25,8 +25,8 @@ def compare(baseline, candidate, measure, pairs):
         candidate_samples.append(candidate_us)
         ratios.append(speedup)
         print(
-            f"PAIR {index + 1:02d} {order} baseline_3stage_us={baseline_us:.3f} "
-            f"candidate_2stage_us={candidate_us:.3f} speedup={speedup:.4f}x",
+            f"PAIR {index + 1:02d} {order} {labels[0]}_us={baseline_us:.3f} "
+            f"{labels[1]}_us={candidate_us:.3f} speedup={speedup:.4f}x",
             flush=True,
         )
 

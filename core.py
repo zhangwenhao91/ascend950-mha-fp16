@@ -42,6 +42,7 @@ def flash_attention_fwd(
     tiling=None,
     manual_schedule=False,
     return_lse=False,
+    pretransposed_v=False,
 ):
     tiling = tiling or FwdTiling()
 
@@ -67,6 +68,11 @@ def flash_attention_fwd(
         assert q_len > 0 and q_len % BR == 0
     if isinstance(kv_len, int):
         assert kv_len > 0 and kv_len % BC == 0
+    if pretransposed_v:
+        assert isinstance(q_len, int) and isinstance(kv_len, int), "Pretransposed V requires static lengths."
+        assert (q_len, kv_len) == (4096, 4096), "Pretransposed V is only enabled for 4096×4096."
+        assert not manual_schedule and not return_lse, "Pretransposed V requires the automatic forward schedule."
+    v_shape = (D, kv_len) if pretransposed_v else (kv_len, D)
 
     # Ascend copies clamp GM tails and zero-pad partial L1 tiles.
     NUM_M_TILES = (q_len + BR - 1) // BR
@@ -185,7 +191,10 @@ def flash_attention_fwd(
 
     @T.macro
     def pv(kv, V, P_shared, V_shared, pv_a_l0, pv_b_l0, pv_acc_l0c, O_tmp_ub):
-        T.copy(V[kv * BC : (kv + 1) * BC, 0:D], V_shared[0:D, 0:BC], transpose=True)
+        if pretransposed_v:
+            T.copy(V[0:D, kv * BC : (kv + 1) * BC], V_shared[0:D, 0:BC])
+        else:
+            T.copy(V[kv * BC : (kv + 1) * BC, 0:D], V_shared[0:D, 0:BC], transpose=True)
         T.copy(P_shared[0:BR, 0:BC], pv_a_l0)
         T.copy(V_shared[0:D, 0:BC], pv_b_l0)
         T.gemm(pv_a_l0, pv_b_l0, pv_acc_l0c, transpose_B=True, clear_accum=True)
@@ -346,7 +355,7 @@ def flash_attention_fwd(
         def main(
             Q: T.Buffer((q_len, D), dtype),
             K: T.Buffer((kv_len, D), dtype),
-            V: T.Buffer((kv_len, D), dtype),
+            V: T.Buffer(v_shape, dtype),
             O: T.Buffer((q_len, D), out_dtype),
         ):
             with T.Kernel(NUM_BLOCKS) as bx:
