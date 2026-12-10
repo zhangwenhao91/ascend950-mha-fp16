@@ -180,4 +180,6 @@ python diagnose_cube_stages.py
 
 在支持 `msprof op --aic-metrics=Default,PipeTimeline` 和 `bisheng::cce::mark_stamp<PIPE_M>` 的 Ascend 950 环境运行。脚本分别启动 P2 和 P3 的诊断构建，通过 TileLang 设备源码回调在 AIC 段中放置标记。每个 QK/PV 阶段有两个区间，分别围绕紧邻 MMAD 的 Cube 依赖等待指令和 MMAD 指令。区间长度包含标记和指令发射的开销。更早的等待以及其他管线的等待不在这些区间内。
 
-摘要位于 `local-profile-cube-stages/summary.json`，包含每类区间的观测数量、完整 Cube 轨道数、每条完整轨道的 32 个 KV 块合计耗时的中位数和最大值，以及 P3 相对 P2 的中位数差。任何一类区间少于或多于 32 个的轨道均排除在耗时汇总之外。原始 trace、插桩源码和日志保存在 `raw/p2/` 和 `raw/p3/`。正式性能比较继续使用 `compare_mha_p_buffer_depth.py`。
+默认只标记逻辑 KV 块 12–19。脚本从各自的 MMAD 循环守卫读取流水线偏移，让 P2/P3 的 QK 和 PV 对应相同的逻辑块。可用 `--window-start` 和 `--window-tiles` 调整窗口，重跑时用 `--output` 指定新目录。
+
+摘要位于 `local-profile-cube-stages/summary.json`，包含每类区间的观测数量、完整 Cube 轨道数、每条完整轨道在该窗口内的合计耗时中位数和最大值，以及 P3 相对 P2 的中位数差。各类区间数与窗口块数一致的轨道才纳入耗时汇总。原始 trace、插桩源码和日志保存在 `raw/p2/` 和 `raw/p3/`。正式性能比较继续使用 `compare_mha_p_buffer_depth.py`。
