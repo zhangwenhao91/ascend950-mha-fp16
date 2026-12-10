@@ -50,6 +50,7 @@ def flash_attention_fwd(
     p_buffer_versions=None,
     p_ub_versions=2,
     transpose_v_in_l0=False,
+    split_kv=False,
 ):
     tiling = tiling or FwdTiling()
 
@@ -92,7 +93,7 @@ def flash_attention_fwd(
     if keep_q_in_l0:
         assert isinstance(q_len, int) and isinstance(kv_len, int), "Resident Q requires static lengths."
         assert (q_len, kv_len) == (4096, 4096), "Resident Q is only enabled for 4096×4096."
-        assert not manual_schedule and not return_lse, "Resident Q requires the automatic forward schedule."
+        assert not manual_schedule and (not return_lse or split_kv), "Unsupported resident Q schedule."
     if fused_softmax_rows:
         assert keep_q_in_l0 and not (pretransposed_v or load_v_before_softmax), (
             "Fused softmax requires the resident-Q baseline schedule."
@@ -107,6 +108,10 @@ def flash_attention_fwd(
         assert p_buffer_versions == 2 and p_ub_versions == 2, "V copy experiment requires P2."
         assert not (pretransposed_v or load_v_before_softmax or fused_softmax_rows)
     v_l1_shape = (BC, D) if transpose_v_in_l0 else (D, BC)
+    if split_kv:
+        assert return_lse and keep_q_in_l0 and p_buffer_versions == 2 and p_ub_versions == 2
+        assert (BR, BC, PIPELINE_STAGES) == (128, 128, 3) and out_dtype == "float32" and num_blocks is None
+        assert not (pretransposed_v or load_v_before_softmax or fused_softmax_rows or transpose_v_in_l0)
     if BR == 64:
         assert p_buffer_versions == 2 and p_ub_versions == 2 and keep_q_in_l0
         assert not (pretransposed_v or load_v_before_softmax or fused_softmax_rows or transpose_v_in_l0)
@@ -532,15 +537,19 @@ def flash_attention_fwd(
 
         return main
 
+    splits = 2 if split_kv else 1
+    kv_tiles_per_split = NUM_KV_BLOCKS // splits
+    partial_rows = q_len * splits if split_kv else q_len
+
     @T.prim_func
     def main_with_lse(
         Q: T.Buffer((q_len, D), dtype),
         K: T.Buffer((kv_len, D), dtype),
         V: T.Buffer((kv_len, D), dtype),
-        O: T.Buffer((q_len, D), out_dtype),
-        LSE: T.Buffer((q_len,), accum_dtype),
+        O: T.Buffer((partial_rows, D), out_dtype),
+        LSE: T.Buffer((partial_rows,), accum_dtype),
     ):
-        with T.Kernel(NUM_BLOCKS) as bx:
+        with T.Kernel(NUM_BLOCKS * splits) as bx:
             Q_shared = T.alloc_l1((BR, D), dtype)
             K_shared = T.alloc_l1((BC, D), dtype)
             V_shared = T.alloc_l1((D, BC), dtype)
@@ -563,33 +572,52 @@ def flash_attention_fwd(
             alpha_ub = T.alloc_shared((ROWS,), accum_dtype)
             old_m_ub = T.alloc_shared((ROWS,), accum_dtype)
             row_sum_ub = T.alloc_shared((ROWS,), accum_dtype)
-            T.annotate_buffer_versions(
-                {
-                    K_shared: 3,
-                    V_shared: 3,
-                    qk_acc_l0c: 2,
-                    pv_acc_l0c: 2,
-                    S_ub: 3,
-                    P_nz_ub: 2,
-                    alpha_ub: 3,
-                    O_tmp_ub: 2,
-                }
-            )
+            if split_kv:
+                T.annotate_buffer_versions(
+                    {
+                        K_shared: 3, V_shared: 3, P_shared: 2,
+                        qk_acc_l0c: 2, pv_acc_l0c: 2, S_ub: 3,
+                        P_nz_ub: 2, alpha_ub: 3, O_tmp_ub: 2,
+                    }
+                )
+            else:
+                T.annotate_buffer_versions(
+                    {
+                        K_shared: 3,
+                        V_shared: 3,
+                        qk_acc_l0c: 2,
+                        pv_acc_l0c: 2,
+                        S_ub: 3,
+                        P_nz_ub: 2,
+                        alpha_ub: 3,
+                        O_tmp_ub: 2,
+                    }
+                )
 
             for local_mt in T.serial(M_TILES_PER_BLOCK):
-                mt = bx * M_TILES_PER_BLOCK + local_mt
+                if split_kv:
+                    mt = bx % NUM_BLOCKS
+                    kv_offset = bx // NUM_BLOCKS * kv_tiles_per_split
+                    out_mt = bx
+                else:
+                    mt = bx * M_TILES_PER_BLOCK + local_mt
+                    kv_offset = 0
+                    out_mt = mt
                 T.copy(Q[mt * BR : (mt + 1) * BR, 0:D], Q_shared[0:BR, 0:D])
 
                 init_m_l(m_ub, l_ub)
                 clear_O_ub(O_ub)
 
+                if split_kv:
+                    T.copy(Q_shared[0:BR, 0:D], qk_a_l0)
+
                 for kv in T.Pipelined(
-                    NUM_KV_BLOCKS,
+                    kv_tiles_per_split,
                     num_stages=PIPELINE_STAGES,
                     annotations={"enable_offset": True},
                 ):
                     kv_step(
-                        kv,
+                        kv + kv_offset,
                         K,
                         V,
                         Q_shared,
@@ -613,11 +641,11 @@ def flash_attention_fwd(
                         row_sum_ub,
                     )
 
-                store_lse(mt, LSE, m_ub, l_ub, row_sum_ub)
+                store_lse(out_mt, LSE, m_ub, l_ub, row_sum_ub)
                 if is_cast_out:
                     O_cast_ub = T.view(O_ub, (ROWS * 2, D), dtype=out_dtype)
-                    finalize_cast(mt, O, O_ub, O_cast_ub, l_ub)
+                    finalize_cast(out_mt, O, O_ub, O_cast_ub, l_ub)
                 else:
-                    finalize_fp32(mt, O, O_ub, l_ub)
+                    finalize_fp32(out_mt, O, O_ub, l_ub)
 
     return main_with_lse
