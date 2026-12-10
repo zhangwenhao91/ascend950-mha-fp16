@@ -20,13 +20,17 @@ def compile_baseline(dynamic, symbol=None):
     return compile_mha(dynamic, symbol=symbol)
 
 
-def compile_mha(dynamic, *, tiling: FwdTiling | None = None, symbol=None, compile_flags=None, pretransposed_v=False):
+def compile_mha(
+    dynamic, *, tiling: FwdTiling | None = None, symbol=None, compile_flags=None,
+    pretransposed_v=False, keep_q_in_l0=False,
+):
     if dynamic:
         q_len, kv_len = T.dynamic("q_len"), T.dynamic("kv_len")
     else:
         q_len, kv_len = STATIC_SHAPES[0]
     program = flash_attention_fwd(
         q_len, kv_len, HEAD_DIM, out_dtype="float32", tiling=tiling, pretransposed_v=pretransposed_v,
+        keep_q_in_l0=keep_q_in_l0,
     )
     if symbol is not None:
         program = program.with_attr("global_symbol", symbol)
