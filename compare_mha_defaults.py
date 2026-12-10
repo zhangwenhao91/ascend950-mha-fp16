@@ -27,7 +27,7 @@ def main():
             mode = "dynamic" if dynamic else "static"
             label = f"{mode} q={q_len} kv={kv_len}"
             inputs = make_inputs(q_len, kv_len)
-            cores, partition = dispatch(inputs[0])
+            cores, partition = dispatch(*inputs[:2])
             route = "pr42_contiguous" if partition else "whole_q"
             print(f"DISPATCH {label} cube_cores={cores} route={route}", flush=True)
             expected = reference_output(*inputs)

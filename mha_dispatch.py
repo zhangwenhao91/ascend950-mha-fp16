@@ -57,6 +57,11 @@ def merge_partials(q_len, kv_len, cores):
     return merge
 
 
+def should_partition(q_len, kv_len, cores):
+    q_tiles = (q_len + 127) // 128
+    return kv_len > 256 and 1 < cores < q_tiles and q_tiles % cores != 0
+
+
 def compile_default_mha(dynamic):
     import tilelang
     import tilelang.ascend.language as T
@@ -101,14 +106,12 @@ def compile_default_mha(dynamic):
     def cube_cores(index):
         return int(torch.npu.get_device_properties(index).cube_core_num)
 
-    def dispatch(q):
+    def dispatch(q, k):
         cores = cube_cores(q.device.index)
-        q_tiles = (q.shape[0] + 127) // 128
-        partition = 1 < cores < q_tiles and q_tiles % cores != 0
-        return cores, partition
+        return cores, should_partition(q.shape[0], k.shape[0], cores)
 
     def run(q, k, v):
-        cores, partition = dispatch(q)
+        cores, partition = dispatch(q, k)
         forward, merge = compile_route(q.device.index, cores if partition else 0)
         if merge is None:
             return forward(q, k, v)
