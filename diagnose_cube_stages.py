@@ -11,7 +11,7 @@ from statistics import median
 import subprocess
 import sys
 
-from analyze_cube_waits import CUBE_TRACK, inspect_source
+from analyze_cube_waits import CUBE_TRACK, inspect_source, operands
 from diagnose_static_overlap import trace_events
 
 
@@ -23,6 +23,68 @@ REGIONS = {
     22: ("PV", "mmad"),
 }
 KV_TILES = 32
+READY_REGIONS = {31: ("P", "readiness_wait"), 32: ("V", "readiness_wait")}
+MTE1_TRACK = re.compile(r"(?<![A-Z0-9])MTE1(?![A-Z0-9])")
+
+
+def instrument_pv_ready(source):
+    lines = source.splitlines()
+    _, sites, _ = inspect_source(lines, set(), set())
+    pv = [line for line, phase in sites.items() if phase == "PV"]
+    if len(pv) != 1:
+        raise ValueError("Expected one identifiable PV MMAD")
+    _, p_operand, v_operand, *_ = operands(lines[pv[0] - 1])
+    tagged = {}
+    for name, opcode, dst, tag in (
+        ("P", "asc_copy_l12l0a(", p_operand, 31),
+        ("V", "asc_copy_l12l0b(", v_operand, 32),
+    ):
+        copies = [
+            i for i, line in enumerate(lines, 1)
+            if line.strip().startswith(opcode) and operands(line)[0] == dst
+        ]
+        if len(copies) != 1:
+            raise ValueError(f"Expected one L1-to-L0 copy writing PV operand {name}")
+        copy = copies[0]
+        first = copy
+        for i in range(copy - 1, 0, -1):
+            line = lines[i - 1].strip()
+            if not line.startswith(("asc_sync_wait(", "asc_sync_intra_wait(")):
+                break
+            args = operands(line)
+            if name == "P" and line.startswith("asc_sync_intra_wait(") and args[0] == "PIPE_MTE1":
+                producers = [
+                    j for j in range(1, len(lines))
+                    if lines[j].strip().startswith("asc_sync_intra_arrive(")
+                    and operands(lines[j]) == ["PIPE_MTE3", args[1]]
+                    and lines[j - 1].strip().startswith("asc_copy_ub2l1(")
+                ]
+                if not producers:
+                    break
+            elif name == "V" and line.startswith("asc_sync_wait(") and args[:2] == ["PIPE_MTE2", "PIPE_MTE1"]:
+                if not any(
+                    lines[j].strip().startswith("asc_sync_notify(")
+                    and operands(lines[j]) == args
+                    and lines[j - 1].strip().startswith("asc_copy_gm2l1_")
+                    and re.search(r"\bV\s*\[", lines[j - 1])
+                    for j in range(1, len(lines))
+                ):
+                    break
+            else:
+                break
+            first = i
+        if first == copy:
+            raise ValueError(f"Could not identify the MTE1 readiness wait for {name}")
+        condition = logical_loop_window(lines, copy, 12, 8)
+        for line, bits in ((first, 0x400), (copy, 0xC00)):
+            indent = re.match(r"\s*", lines[line - 1]).group()
+            tagged[line] = f"{indent}if {condition} {{ bisheng::cce::mark_stamp<PIPE_MTE1>({tag | bits}); }}"
+    result = []
+    for index, line in enumerate(lines, 1):
+        if index in tagged:
+            result.append(tagged[index])
+        result.append(line)
+    return "\n".join(result) + "\n"
 
 
 def logical_loop_window(lines, line, start, count):
@@ -109,7 +171,7 @@ def instrument(source, window_start, window_tiles):
     return "\n".join(injected) + "\n"
 
 
-def worker(raw, buffers, window_start, window_tiles):
+def worker(raw, buffers, window_start, window_tiles, pv_ready=False):
     import tilelang
     from tilelang.ascend.callback import register_ascend_postproc
     from test_mha_fp16 import compile_mha, make_inputs, torch
@@ -121,7 +183,7 @@ def worker(raw, buffers, window_start, window_tiles):
         if SYMBOL not in source:
             return source
         try:
-            marked = instrument(source, window_start, window_tiles)
+            marked = instrument_pv_ready(source) if pv_ready else instrument(source, window_start, window_tiles)
         except ValueError:
             (raw / "unparsed_kernel.asc").write_text(source, encoding="utf-8")
             raise
@@ -141,7 +203,9 @@ def worker(raw, buffers, window_start, window_tiles):
     torch.npu.synchronize()
 
 
-def summarize(trace, window_tiles):
+def summarize(trace, window_tiles, pv_ready=False):
+    regions = READY_REGIONS if pv_ready else REGIONS
+    track_pattern = MTE1_TRACK if pv_ready else CUBE_TRACK
     events = trace_events(trace)
     names = {
         (event.get("pid"), event.get("tid")): event.get("args", {}).get("name", "")
@@ -154,10 +218,10 @@ def summarize(trace, window_tiles):
         if event.get("ph") != "X":
             continue
         region = re.fullmatch(r"Region(\d+)", str(event.get("name", "")))
-        if region is None or int(region[1]) not in REGIONS:
+        if region is None or int(region[1]) not in regions:
             continue
         track = (event.get("pid"), event.get("tid"))
-        if not CUBE_TRACK.search(f"{track[1]} {names.get(track, '')}".upper()):
+        if not track_pattern.search(f"{track[1]} {names.get(track, '')}".upper()):
             continue
         tag = int(region[1])
         all_track_counts[tag] += 1
@@ -167,15 +231,22 @@ def summarize(trace, window_tiles):
 
     complete = [
         values for values in per_track.values()
-        if all(len(values[tag]) == window_tiles for tag in REGIONS)
+        if all(len(values[tag]) == window_tiles for tag in regions)
     ]
-    metrics = {"QK": {}, "PV": {}}
-    for tag, (phase, kind) in REGIONS.items():
+    metrics = defaultdict(dict)
+    for tag, (phase, kind) in regions.items():
         totals = [math.fsum(values[tag]) for values in complete]
         metrics[phase][kind] = {
             "regions_seen": all_track_counts[tag],
             "median_total_us_per_complete_track": round(median(totals), 6) if totals else None,
             "max_total_us_per_complete_track": round(max(totals), 6) if totals else None,
+        }
+    if pv_ready:
+        return {
+            "status": "ok" if complete else "no_complete_mte1_tracks",
+            "mte1_tracks_with_regions": len(per_track),
+            "complete_mte1_tracks": len(complete),
+            "phases": metrics,
         }
     return {
         "status": "ok" if complete else "no_complete_cube_tracks",
@@ -186,7 +257,7 @@ def summarize(trace, window_tiles):
     }
 
 
-def capture(msprof, raw, buffers, window_start, window_tiles):
+def capture(msprof, raw, buffers, window_start, window_tiles, pv_ready=False):
     raw.mkdir(mode=0o700, parents=True)
     command = [
         msprof, "op", "--aic-metrics=Default,PipeTimeline", f"--kernel-name={SYMBOL}",
@@ -194,6 +265,8 @@ def capture(msprof, raw, buffers, window_start, window_tiles):
         sys.executable, str(Path(__file__).resolve()), "--worker", str(raw), "--buffers", str(buffers),
         "--window-start", str(window_start), "--window-tiles", str(window_tiles),
     ]
+    if pv_ready:
+        command.append("--pv-ready")
     with (raw / "msprof.log").open("wb") as log:
         run = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, check=False)
     if (raw / "unparsed_kernel.asc").is_file():
@@ -204,7 +277,7 @@ def capture(msprof, raw, buffers, window_start, window_tiles):
     if len(traces) != 1:
         return {"status": "missing_or_ambiguous_trace"}
     try:
-        return summarize(traces[0], window_tiles)
+        return summarize(traces[0], window_tiles, pv_ready)
     except (OSError, TypeError, KeyError, ValueError):
         return {"status": "invalid_trace"}
 
@@ -216,13 +289,16 @@ def main():
     parser.add_argument("--window-tiles", type=int, default=8, help="number of logical KV tiles to mark")
     parser.add_argument("--worker", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--buffers", type=int, choices=(2, 3), help=argparse.SUPPRESS)
+    parser.add_argument("--pv-ready", action="store_true", help="capture P2 PV operand waits on MTE1")
     args = parser.parse_args()
     if args.window_start < 0 or args.window_tiles < 1 or args.window_start + args.window_tiles > KV_TILES:
         parser.error("the diagnostic window must be within logical KV tiles 0 through 31")
+    if args.pv_ready and (args.window_start, args.window_tiles) != (12, 8):
+        parser.error("--pv-ready requires logical tiles 12–19")
     if args.worker:
         if args.buffers is None:
             parser.error("worker requires --buffers")
-        worker(args.worker, args.buffers, args.window_start, args.window_tiles)
+        worker(args.worker, args.buffers, args.window_start, args.window_tiles, args.pv_ready)
         return 0
 
     msprof = shutil.which("msprof")
@@ -230,6 +306,17 @@ def main():
         parser.error("msprof is missing from PATH")
     output = args.output.resolve()
     output.mkdir(mode=0o700, parents=True, exist_ok=False)
+    if args.pv_ready:
+        result = capture(msprof, output / "raw" / "p2", 2, 12, 8, pv_ready=True)
+        summary = {
+            "variant": "p2",
+            "logical_kv_window": {"first_tile": 12, "tile_count": 8},
+            "measurement": "instrumented_mte1_wait_regions",
+            **result,
+        }
+        (output / "summary.json").write_text(json.dumps(summary, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+        print(result["status"])
+        return int(result["status"] != "ok")
     summary = {
         "case": "static_4096_4096_fp16",
         "measurement": "instrumented_cube_regions",
