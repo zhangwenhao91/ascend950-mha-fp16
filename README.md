@@ -33,3 +33,11 @@ python collect_baseline.py --rounds 7 --output local-profile
 原始 profiler 文件和日志保存在 `local-profile/raw/`。脚本没有上传步骤。拟分享时只需审核 `local-profile/summary.json`，其中仅有固定用例名、配置、状态及白名单数值统计。若某组采集失败，脚本仍保留已完成的计时和其它用例的结果，并以非零状态退出。用新目录名重跑，前一轮目录会保留。
 
 FP16 基线已在 Ascend 950 验证。新增采集流程仍待真机验证。
+
+## 动态 4097×256 流水线对照
+
+```bash
+python compare_mha_stages.py
+```
+
+候选仅将 `FwdTiling.num_stages` 从 3 改为 2。两版共用同一组 FP16 输入，分别通过 PyTorch SDPA 正确性检查后才开始计时。默认执行 8 对，交替采用三级→两级和两级→三级的顺序，每次以 `msprof_detail` 预热 30 次、计时 500 次。每对输出两版延迟以及三级延迟除以两级延迟所得的加速比，最后汇总各版中位延迟与配对加速比中位数。`--pairs` 可指定其他偶数轮数。该实验只覆盖动态 4097×256，两级候选仍待真机验证。

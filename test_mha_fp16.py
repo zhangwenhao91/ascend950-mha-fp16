@@ -8,7 +8,7 @@ import tilelang.ascend.language as T
 import torch
 import torch_npu  # noqa: F401 - register the NPU device with PyTorch
 
-from core import flash_attention_fwd
+from core import FwdTiling, flash_attention_fwd
 
 HEAD_DIM = 128
 STATIC_SHAPES = ((4096, 4096),)
@@ -17,11 +17,15 @@ ERROR_LIMIT = 0.05
 
 
 def compile_baseline(dynamic, symbol=None):
+    return compile_mha(dynamic, symbol=symbol)
+
+
+def compile_mha(dynamic, *, tiling: FwdTiling | None = None, symbol=None):
     if dynamic:
         q_len, kv_len = T.dynamic("q_len"), T.dynamic("kv_len")
     else:
         q_len, kv_len = STATIC_SHAPES[0]
-    program = flash_attention_fwd(q_len, kv_len, HEAD_DIM, out_dtype="float32")
+    program = flash_attention_fwd(q_len, kv_len, HEAD_DIM, out_dtype="float32", tiling=tiling)
     if symbol is not None:
         program = program.with_attr("global_symbol", symbol)
     return tilelang.compile(
@@ -38,6 +42,25 @@ def make_inputs(q_len, kv_len):
     )
 
 
+def reference_output(q, k, v):
+    # Upstream test oracle: PyTorch SDPA on the same input tensors.
+    return torch.nn.functional.scaled_dot_product_attention(
+        q.unsqueeze(0), k.unsqueeze(0), v.unsqueeze(0)
+    ).squeeze(0).float().cpu()
+
+
+def check_output(actual, expected, q_len, label):
+    if actual.dtype != torch.float32 or actual.shape != expected.shape or actual.shape != (q_len, HEAD_DIM):
+        raise AssertionError(f"{label}: unexpected output shape or dtype")
+    max_ref = expected.abs().max().item()
+    max_diff = (actual.cpu() - expected).abs().max().item()
+    rel = max_diff / max_ref
+    summary = f"{label} max_abs={max_diff:.6g} rel={rel:.6g} limit={ERROR_LIMIT}"
+    if not rel < ERROR_LIMIT:
+        raise AssertionError(summary)
+    print(f"PASS {summary}", flush=True)
+
+
 def run_cases(dynamic, benchmark=False):
     mode = "dynamic" if dynamic else "static"
     shapes = DYNAMIC_SHAPES if dynamic else STATIC_SHAPES
@@ -47,19 +70,8 @@ def run_cases(dynamic, benchmark=False):
         q, k, v = make_inputs(q_len, kv_len)
         actual = kernel(q, k, v)
         torch.npu.synchronize()
-        # Upstream test oracle: PyTorch SDPA on the same input tensors.
-        expected = torch.nn.functional.scaled_dot_product_attention(
-            q.unsqueeze(0), k.unsqueeze(0), v.unsqueeze(0)
-        ).squeeze(0).float().cpu()
-        assert actual.dtype == torch.float32
-        assert actual.shape == expected.shape == (q_len, HEAD_DIM)
-        max_ref = expected.abs().max().item()
-        max_diff = (actual.cpu() - expected).abs().max().item()
-        rel = max_diff / max_ref
         case = f"{mode} q={q_len} kv={kv_len}"
-        summary = f"{case} max_abs={max_diff:.6g} rel={rel:.6g} limit={ERROR_LIMIT}"
-        assert rel < ERROR_LIMIT, summary
-        print(f"PASS {summary}", flush=True)
+        check_output(actual, reference_output(q, k, v), q_len, case)
 
         if benchmark:
             from tilelang.profiler import do_bench
