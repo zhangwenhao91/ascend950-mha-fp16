@@ -46,6 +46,7 @@ def flash_attention_fwd(
     keep_q_in_l0=None,
     load_v_before_softmax=False,
     fused_softmax_rows=False,
+    double_buffer_p=False,
 ):
     tiling = tiling or FwdTiling()
 
@@ -90,6 +91,10 @@ def flash_attention_fwd(
     if fused_softmax_rows:
         assert keep_q_in_l0 and not (pretransposed_v or load_v_before_softmax), (
             "Fused softmax requires the resident-Q baseline schedule."
+        )
+    if double_buffer_p:
+        assert keep_q_in_l0 and not (pretransposed_v or load_v_before_softmax or fused_softmax_rows), (
+            "Double-buffered probabilities require the resident-Q baseline schedule."
         )
     if load_v_before_softmax:
         assert keep_q_in_l0 and not pretransposed_v, "Early V load requires resident Q and the original V layout."
@@ -424,18 +429,33 @@ def flash_attention_fwd(
                 alpha_ub = T.alloc_shared((ROWS,), accum_dtype)
                 old_m_ub = T.alloc_shared((ROWS,), accum_dtype)
                 row_sum_ub = T.alloc_shared((ROWS,), accum_dtype)
-                T.annotate_buffer_versions(
-                    {
-                        K_shared: 3,
-                        V_shared: 3,
-                        qk_acc_l0c: 2,
-                        pv_acc_l0c: 2,
-                        S_ub: 3,
-                        P_nz_ub: 2,
-                        alpha_ub: 3,
-                        O_tmp_ub: 2,
-                    }
-                )
+                if double_buffer_p:
+                    T.annotate_buffer_versions(
+                        {
+                            K_shared: 3,
+                            V_shared: 3,
+                            P_shared: 2,
+                            qk_acc_l0c: 2,
+                            pv_acc_l0c: 2,
+                            S_ub: 3,
+                            P_nz_ub: 2,
+                            alpha_ub: 3,
+                            O_tmp_ub: 2,
+                        }
+                    )
+                else:
+                    T.annotate_buffer_versions(
+                        {
+                            K_shared: 3,
+                            V_shared: 3,
+                            qk_acc_l0c: 2,
+                            pv_acc_l0c: 2,
+                            S_ub: 3,
+                            P_nz_ub: 2,
+                            alpha_ub: 3,
+                            O_tmp_ub: 2,
+                        }
+                    )
 
                 for local_mt in T.serial(M_TILES_PER_BLOCK):
                     mt = bx * M_TILES_PER_BLOCK + local_mt
