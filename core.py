@@ -52,6 +52,7 @@ def flash_attention_fwd(
     transpose_v_in_l0=False,
     split_kv=False,
     balance_28=False,
+    balanced_cores=None,
 ):
     tiling = tiling or FwdTiling()
 
@@ -94,7 +95,7 @@ def flash_attention_fwd(
     if keep_q_in_l0:
         assert isinstance(q_len, int) and isinstance(kv_len, int), "Resident Q requires static lengths."
         assert (q_len, kv_len) == (4096, 4096), "Resident Q is only enabled for 4096×4096."
-        assert not manual_schedule and (not return_lse or split_kv or balance_28), "Unsupported resident Q schedule."
+        assert not manual_schedule and (not return_lse or split_kv or balance_28 or balanced_cores is not None), "Unsupported resident Q schedule."
     if fused_softmax_rows:
         assert keep_q_in_l0 and not (pretransposed_v or load_v_before_softmax), (
             "Fused softmax requires the resident-Q baseline schedule."
@@ -109,8 +110,10 @@ def flash_attention_fwd(
         assert p_buffer_versions == 2 and p_ub_versions == 2, "V copy experiment requires P2."
         assert not (pretransposed_v or load_v_before_softmax or fused_softmax_rows)
     v_l1_shape = (BC, D) if transpose_v_in_l0 else (D, BC)
-    if split_kv or balance_28:
-        assert not (split_kv and balance_28)
+    if split_kv or balance_28 or balanced_cores is not None:
+        assert sum((split_kv, balance_28, balanced_cores is not None)) == 1
+        if balanced_cores is not None:
+            assert 1 < balanced_cores < 32 and 32 % balanced_cores != 0
         assert return_lse and keep_q_in_l0 and p_buffer_versions == 2 and p_ub_versions == 2
         assert (BR, BC, PIPELINE_STAGES) == (128, 128, 3) and out_dtype == "float32" and num_blocks is None
         assert not (pretransposed_v or load_v_before_softmax or fused_softmax_rows or transpose_v_in_l0)
@@ -545,6 +548,12 @@ def flash_attention_fwd(
     local_tasks = 2 if balance_28 else M_TILES_PER_BLOCK
     partial_rows = 56 * BR if balance_28 else (q_len * splits if split_kv else q_len)
 
+    if balanced_cores is not None:
+        launch_blocks = balanced_cores
+        local_tasks = T.ceildiv(NUM_M_TILES, balanced_cores) + 1
+        partial_rows = (NUM_M_TILES + balanced_cores - 1) * BR
+    total_tasks = NUM_M_TILES * NUM_KV_BLOCKS
+
     @T.prim_func
     def main_with_lse(
         Q: T.Buffer((q_len, D), dtype),
@@ -576,7 +585,7 @@ def flash_attention_fwd(
             alpha_ub = T.alloc_shared((ROWS,), accum_dtype)
             old_m_ub = T.alloc_shared((ROWS,), accum_dtype)
             row_sum_ub = T.alloc_shared((ROWS,), accum_dtype)
-            if split_kv or balance_28:
+            if split_kv or balance_28 or balanced_cores is not None:
                 T.annotate_buffer_versions(
                     {
                         K_shared: 3, V_shared: 3, P_shared: 2,
@@ -598,8 +607,16 @@ def flash_attention_fwd(
                     }
                 )
 
+            if balanced_cores is not None:
+                flat_begin = bx * total_tasks // launch_blocks
+                flat_end = (bx + 1) * total_tasks // launch_blocks
             for local_mt in T.serial(local_tasks):
-                if balance_28:
+                if balanced_cores is not None:
+                    mt = flat_begin // NUM_KV_BLOCKS + local_mt
+                    kv_offset = T.max(flat_begin - mt * NUM_KV_BLOCKS, 0)
+                    kv_count = T.min(flat_end - mt * NUM_KV_BLOCKS, NUM_KV_BLOCKS) - kv_offset
+                    out_mt = mt + bx
+                elif balance_28:
                     segment = bx % 7
                     # Seven segments per tail Q block: 5+5+5+5+4+4+4 KV tiles.
                     mt = T.if_then_else(local_mt == 0, bx, 28 + bx // 7)
@@ -618,49 +635,50 @@ def flash_attention_fwd(
                     kv_offset = 0
                     kv_count = kv_tiles_per_split
                     out_mt = mt
-                T.copy(Q[mt * BR : (mt + 1) * BR, 0:D], Q_shared[0:BR, 0:D])
+                if balanced_cores is None or kv_count > 0:
+                    T.copy(Q[mt * BR : (mt + 1) * BR, 0:D], Q_shared[0:BR, 0:D])
 
-                init_m_l(m_ub, l_ub)
-                clear_O_ub(O_ub)
+                    init_m_l(m_ub, l_ub)
+                    clear_O_ub(O_ub)
 
-                if split_kv or balance_28:
-                    T.copy(Q_shared[0:BR, 0:D], qk_a_l0)
+                    if split_kv or balance_28 or balanced_cores is not None:
+                        T.copy(Q_shared[0:BR, 0:D], qk_a_l0)
 
-                for kv in T.Pipelined(
-                    kv_count,
-                    num_stages=PIPELINE_STAGES,
-                    annotations={"enable_offset": True},
-                ):
-                    kv_step(
-                        kv + kv_offset,
-                        K,
-                        V,
-                        Q_shared,
-                        K_shared,
-                        V_shared,
-                        P_shared,
-                        qk_a_l0,
-                        qk_b_l0,
-                        pv_a_l0,
-                        pv_b_l0,
-                        qk_acc_l0c,
-                        pv_acc_l0c,
-                        S_ub,
-                        P_nz_ub,
-                        O_tmp_ub,
-                        O_ub,
-                        m_ub,
-                        l_ub,
-                        alpha_ub,
-                        old_m_ub,
-                        row_sum_ub,
-                    )
+                    for kv in T.Pipelined(
+                        kv_count,
+                        num_stages=PIPELINE_STAGES,
+                        annotations={"enable_offset": True},
+                    ):
+                        kv_step(
+                            kv + kv_offset,
+                            K,
+                            V,
+                            Q_shared,
+                            K_shared,
+                            V_shared,
+                            P_shared,
+                            qk_a_l0,
+                            qk_b_l0,
+                            pv_a_l0,
+                            pv_b_l0,
+                            qk_acc_l0c,
+                            pv_acc_l0c,
+                            S_ub,
+                            P_nz_ub,
+                            O_tmp_ub,
+                            O_ub,
+                            m_ub,
+                            l_ub,
+                            alpha_ub,
+                            old_m_ub,
+                            row_sum_ub,
+                        )
 
-                store_lse(out_mt, LSE, m_ub, l_ub, row_sum_ub)
-                if is_cast_out:
-                    O_cast_ub = T.view(O_ub, (ROWS * 2, D), dtype=out_dtype)
-                    finalize_cast(out_mt, O, O_ub, O_cast_ub, l_ub)
-                else:
-                    finalize_fp32(out_mt, O, O_ub, l_ub)
+                    store_lse(out_mt, LSE, m_ub, l_ub, row_sum_ub)
+                    if is_cast_out:
+                        O_cast_ub = T.view(O_ub, (ROWS * 2, D), dtype=out_dtype)
+                        finalize_cast(out_mt, O, O_ub, O_cast_ub, l_ub)
+                    else:
+                        finalize_fp32(out_mt, O, O_ub, l_ub)
 
     return main_with_lse

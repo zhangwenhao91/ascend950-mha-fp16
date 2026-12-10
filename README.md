@@ -218,6 +218,16 @@ python compare_mha_auto_balance.py
 
 脚本打印核数和所选路线，用 SDPA 校验，再以同步墙钟做 8 对无标记 AB/BA。候选计时包含 NPU 合并和输出拼接。28 核混合任务的 TileLang 编译及性能待真机验证。
 
+### 按 PR #42 的连续任务区间分核
+
+```bash
+python compare_mha_pr42_balance.py
+```
+
+静态 4096×4096 的候选把 Q 块和 KV 块展平，按当前设备的 Cube 核数等分连续任务区间。28 核时，每核分到 36 或 37 个 KV 任务。区间跨越 Q 块时，只为跨核 Q 块合并两份部分结果。合并由单个 TileLang kernel 完成，沿用 P2 的 FP16 输入、128×128 分块和 QK 实现。整块可均分时使用 P2。 [TileLang Ascend PR #42](https://github.com/yangsichan/tilelang-asc/pull/42)
+
+脚本先做 SDPA 校验，再以同步墙钟做 8 对无标记 AB/BA。候选计时包含合并 kernel。静态编译、精度和性能待真机验证。
+
 ### 用 Cube 阶段标记对照 P2/P3
 
 ```bash
