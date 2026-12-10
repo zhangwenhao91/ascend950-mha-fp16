@@ -41,3 +41,21 @@ python compare_mha_stages.py
 ```
 
 候选仅将 `FwdTiling.num_stages` 从 3 改为 2。两版共用同一组 FP16 输入，分别通过 PyTorch SDPA 正确性检查后才开始计时。默认执行 8 对，交替采用三级→两级和两级→三级的顺序，每次以 `msprof_detail` 预热 30 次、计时 500 次。每对输出两版延迟以及三级延迟除以两级延迟所得的加速比，最后汇总各版中位延迟与配对加速比中位数。`--pairs` 可指定其他偶数轮数。该实验只覆盖动态 4097×256，两级候选仍待真机验证。
+
+## 静态 4096×4096 的 K/V 搬运重叠诊断
+
+```bash
+python diagnose_static_overlap.py
+```
+
+脚本以独立的 `-g` 构建运行原三级静态调度，用 `msprof op InstrTimeline` 在同一次采集中记录 MTE2、Cube 和 Vector 时间线。需要当前 CANN 支持 `--instr-timeline-pipe=mte2|cube|vector`。原始 trace、生成的内核源码和日志都保存在 `local-profile-overlap/raw/`。
+
+如果源码栈能直接关联到 `core.py` 的 K/V 搬运行，脚本会生成 K/V 单独统计。如果摘要状态为 `kv_source_mapping_required`，请在真机上查看 `raw/mte2_source_locations.json` 和 `raw/tl_kernel.asc`，确认哪些生成代码行对应 K 和 V 的 GM→片上搬运。将行号传给以下命令即可重算，无需再次跑卡。请用实际行号替换示例值。
+
+```bash
+python diagnose_static_overlap.py --analyze-only --k-lines 100,104-106 --v-lines 200,204-206
+```
+
+`summary.json` 中的 `uncovered_transfer_us` 是观察到的搬运区间并集减去与 Cube/Vector 活跃区间并集的交集。`all_mte2_observed` 还可能包含 Q 和其他 MTE2 搬运。`source_attributed_kv_observed` 只计入确认归属的 K/V 指令。统计使用采样轨道的共同时间轴，计算覆盖可来自不同核；暴露时间不能解释为同一核的依赖等待、整卡临界路径或可兑现的加速。若检测到指令上限或截断，`possible_truncation` 会标记为真，结果只描述捕获片段。
+
+脚本无上传步骤。需要分享时，仅审核和分享 `local-profile-overlap/summary.json`。缺失管线、待映射或检测到截断时，脚本会写出已有摘要并返回非零退出码。采集流程待真机验证。

@@ -20,7 +20,7 @@ def compile_baseline(dynamic, symbol=None):
     return compile_mha(dynamic, symbol=symbol)
 
 
-def compile_mha(dynamic, *, tiling: FwdTiling | None = None, symbol=None):
+def compile_mha(dynamic, *, tiling: FwdTiling | None = None, symbol=None, compile_flags=None):
     if dynamic:
         q_len, kv_len = T.dynamic("q_len"), T.dynamic("kv_len")
     else:
@@ -32,6 +32,7 @@ def compile_mha(dynamic, *, tiling: FwdTiling | None = None, symbol=None):
         program,
         out_idx=-1,
         pass_configs={tilelang.PassConfigKey.TL_ENABLE_FAST_MATH: True},
+        **({"compile_flags": compile_flags} if compile_flags else {}),
     )
 
 
