@@ -49,6 +49,7 @@ def flash_attention_fwd(
     double_buffer_p=False,
     p_buffer_versions=None,
     p_ub_versions=2,
+    transpose_v_in_l0=False,
 ):
     tiling = tiling or FwdTiling()
 
@@ -100,6 +101,10 @@ def flash_attention_fwd(
         assert p_ub_versions == 3 and p_buffer_versions == 2, (
             "Three UB probability buffers require two L1 probability buffers."
         )
+    if transpose_v_in_l0:
+        assert p_buffer_versions == 2 and p_ub_versions == 2, "V copy experiment requires P2."
+        assert not (pretransposed_v or load_v_before_softmax or fused_softmax_rows)
+    v_l1_shape = (BC, D) if transpose_v_in_l0 else (D, BC)
     if p_buffer_versions is not None:
         assert p_buffer_versions in (2, 3), "Expected two or three probability buffers."
         assert keep_q_in_l0 and not (pretransposed_v or load_v_before_softmax or fused_softmax_rows), (
@@ -241,7 +246,9 @@ def flash_attention_fwd(
 
     @T.macro
     def load_v(kv, V, V_shared):
-        if pretransposed_v:
+        if transpose_v_in_l0:
+            T.copy(V[kv * BC : (kv + 1) * BC, 0:D], V_shared[0:BC, 0:D])
+        elif pretransposed_v:
             T.copy(V[0:D, kv * BC : (kv + 1) * BC], V_shared[0:D, 0:BC])
         else:
             T.copy(V[kv * BC : (kv + 1) * BC, 0:D], V_shared[0:D, 0:BC], transpose=True)
@@ -249,7 +256,10 @@ def flash_attention_fwd(
     @T.macro
     def pv(P_shared, V_shared, pv_a_l0, pv_b_l0, pv_acc_l0c, O_tmp_ub):
         T.copy(P_shared[0:BR, 0:BC], pv_a_l0)
-        T.copy(V_shared[0:D, 0:BC], pv_b_l0)
+        if transpose_v_in_l0:
+            T.copy(V_shared[0:BC, 0:D], pv_b_l0, transpose=True)
+        else:
+            T.copy(V_shared[0:D, 0:BC], pv_b_l0)
         T.gemm(pv_a_l0, pv_b_l0, pv_acc_l0c, transpose_B=True, clear_accum=True)
         T.dual_copy(pv_acc_l0c, O_tmp_ub[0:ROWS, 0:D])
 
@@ -418,7 +428,7 @@ def flash_attention_fwd(
             with T.Kernel(NUM_BLOCKS) as bx:
                 Q_shared = T.alloc_l1((BR, D), dtype)
                 K_shared = T.alloc_l1((BC, D), dtype)
-                V_shared = T.alloc_l1((D, BC), dtype)
+                V_shared = T.alloc_l1(v_l1_shape, dtype)
                 P_shared = T.alloc_l1((BR, BC), dtype)
 
                 qk_a_l0 = T.alloc_l0a((BR, D), dtype)
