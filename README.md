@@ -20,4 +20,16 @@ python -m pytest -q -s test_mha_fp16.py
 python test_mha_fp16.py --benchmark
 ```
 
-当前版本尚未在 Ascend 950 上执行编译、正确性验证或计时。
+## 重复计时和流水线采集
+
+在真机上激活前面的环境，确保 `msprof` 在 PATH 中，然后执行：
+
+```bash
+python collect_baseline.py --rounds 7 --output local-profile
+```
+
+每轮以此前的 `msprof_detail` 设置测四组，每轮交替正反顺序。摘要中的样本是各轮的设备平均延迟，报告最小值、中位数、最大值、均值、样本标准差和变异系数。诊断另用 `msprof op` 的 `PipeUtilization` 采集静态 4096×4096 与动态 4097×256。诊断构建只设置单独的内核符号用于匹配调度，流水线指标按块聚合。占用率反映管线活动，无法直接量出同步等待或 QK、PV 各阶段的耗时。
+
+原始 profiler 文件和日志保存在 `local-profile/raw/`。脚本没有上传步骤。拟分享时只需审核 `local-profile/summary.json`，其中仅有固定用例名、配置、状态及白名单数值统计。若某组采集失败，脚本仍保留已完成的计时和其它用例的结果，并以非零状态退出。用新目录名重跑，前一轮目录会保留。
+
+FP16 基线已在 Ascend 950 验证。新增采集流程仍待真机验证。
