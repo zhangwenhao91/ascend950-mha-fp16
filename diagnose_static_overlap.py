@@ -97,6 +97,7 @@ def analyze(trace, raw, k_lines, v_lines):
     }
     groups = {pipe: [] for pipe in PIPES}
     groups.update({name: [] for name in ("K", "V", "unattributed")})
+    per_pid = {}
     track_counts = Counter()
     locations = Counter()
     asc_sources = {}
@@ -131,6 +132,8 @@ def analyze(trace, raw, k_lines, v_lines):
             continue
         interval = (start, end)
         groups[pipe].append(interval)
+        if pipe in ("MTE2", "CUBE"):
+            per_pid.setdefault(track[0], {"MTE2": [], "CUBE": []})[pipe].append(interval)
         if pipe != "MTE2":
             continue
         frames = list(debug_frames(event))
@@ -180,6 +183,20 @@ def analyze(trace, raw, k_lines, v_lines):
         return {**summary, "status": "missing_pipeline_events"}
     cube, vector = union(groups["CUBE"]), union(groups["VECTOR"])
     summary["all_mte2_observed"] = overlap(groups["MTE2"], cube, vector)
+    # A shared trace process identifies a narrower observation than the global
+    # union. Do not infer Vector pairing or export process identifiers.
+    same_process = [
+        overlap(pipes["MTE2"], union(pipes["CUBE"]), [])
+        for pid, pipes in per_pid.items()
+        if pid is not None and pipes["MTE2"] and pipes["CUBE"]
+    ]
+    if same_process:
+        from statistics import median
+
+        uncovered = [item["uncovered_transfer_us"] for item in same_process]
+        summary["mte2_outside_cube_per_trace_process_us"] = {
+            "count": len(uncovered), "median": median(uncovered), "max": max(uncovered),
+        }
     if groups["K"] and groups["V"]:
         summary["source_attributed_kv_observed"] = overlap(groups["K"] + groups["V"], cube, vector)
         summary["status"] = "partial_trace" if incomplete else "kv_observed"
@@ -188,10 +205,10 @@ def analyze(trace, raw, k_lines, v_lines):
     return summary
 
 
-def worker(raw):
+def worker(raw, resident_q):
     from test_mha_fp16 import compile_mha, make_inputs, torch
 
-    kernel = compile_mha(dynamic=False, symbol=SYMBOL, compile_flags=["-g"], keep_q_in_l0=False)
+    kernel = compile_mha(dynamic=False, symbol=SYMBOL, compile_flags=["-g"], keep_q_in_l0=resident_q)
     (raw / "tl_kernel.asc").write_text(kernel.get_kernel_source(), encoding="utf-8")
     torch.manual_seed(42)
     inputs = make_inputs(4096, 4096)
@@ -204,12 +221,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, default=Path("local-profile-overlap"))
     parser.add_argument("--analyze-only", action="store_true", help="reuse the local raw capture")
+    parser.add_argument("--resident-q", action="store_true", help="profile the current resident-Q implementation")
     parser.add_argument("--k-lines", default="", help="reviewed generated source lines for K, e.g. 100,104-106")
     parser.add_argument("--v-lines", default="", help="reviewed generated source lines for V")
     parser.add_argument("--worker", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.worker:
-        worker(args.worker)
+        worker(args.worker, args.resident_q)
         return 0
     try:
         k_lines, v_lines = source_lines(args.k_lines), source_lines(args.v_lines)
@@ -226,11 +244,15 @@ def main():
             parser.error("msprof is missing from PATH")
         output.mkdir(mode=0o700, parents=True, exist_ok=False)
         raw.mkdir(mode=0o700)
+        variant = "resident_q" if args.resident_q else "original"
+        (raw / "variant.txt").write_text(variant, encoding="utf-8")
         command = [
             msprof, "op", "--aic-metrics=InstrTimeline", "--instr-timeline-pipe=mte2|cube|vector",
             f"--kernel-name={SYMBOL}", "--launch-count=1", "--replay-mode=kernel",
             f"--output={raw}", sys.executable, str(Path(__file__).resolve()), "--worker", str(raw),
         ]
+        if args.resident_q:
+            command.append("--resident-q")
         with (raw / "msprof.log").open("wb") as log:
             result = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, check=False)
         if result.returncode:
@@ -241,6 +263,11 @@ def main():
     if len(traces) != 1:
         parser.error("expected one trace.json(.gz) under the local raw directory")
     summary = analyze(traces[0], raw, k_lines, v_lines)
+    variant_file = raw / "variant.txt"
+    if variant_file.is_file():
+        variant = variant_file.read_text(encoding="utf-8").strip()
+        if variant in ("resident_q", "original"):
+            summary["variant"] = variant
     (output / "summary.json").write_text(json.dumps(summary, indent=2, allow_nan=False) + "\n", encoding="utf-8")
     print(f"{summary['status']}: summary.json written in the output directory")
     return int(summary["status"] != "kv_observed")

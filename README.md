@@ -111,3 +111,14 @@ python compare_mha_early_v.py
 ```
 
 两版均启用 Q 驻留 L0A，使用原始 FP16 输入布局和三级调度。候选把当前 KV 块的 V 搬运移到 QK 之后、softmax 之前，测试 V 搬运能否与 softmax 取得更多重叠。SDPA 校验通过后，脚本默认测 8 对 AB/BA，每次预热 30 次、重复 500 次。实际设备指令顺序和性能待真机确认。
+
+该候选通过 SDPA 校验，8 对真机计时均慢于 Q 驻留基线，配对中位延迟增加 0.56%。
+
+### 当前 Q 驻留路径的诊断
+
+```bash
+python compare_mha_early_v.py --aa
+python diagnose_static_overlap.py --resident-q --output local-profile-resident-q
+```
+
+A/A 使用同一个 Q 驻留内核测两侧，得到同一设备上的配对计时波动。诊断用独立的 `-g` 构建追踪当前 Q 驻留路径，原始数据留在输出目录的 `raw/`。摘要额外报告同一 trace process 内 MTE2 与 Cube 活跃区间未重叠的时间，供检查全局时间并集可能掩盖的局部开销。该统计使用 trace 中的进程分组，未建立 Cube 与 Vector 的逐组对应关系。
