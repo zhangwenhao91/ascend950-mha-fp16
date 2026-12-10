@@ -122,3 +122,11 @@ python diagnose_static_overlap.py --resident-q --output local-profile-resident-q
 ```
 
 A/A 使用同一个 Q 驻留内核测两侧，得到同一设备上的配对计时波动。诊断用独立的 `-g` 构建追踪当前 Q 驻留路径，原始数据留在输出目录的 `raw/`。摘要额外报告同一 trace process 内 MTE2 与 Cube 活跃区间未重叠的时间，供检查全局时间并集可能掩盖的局部开销。该统计使用 trace 中的进程分组，未建立 Cube 与 Vector 的逐组对应关系。
+
+### Softmax 双行融合实验
+
+```bash
+python compare_mha_fused_softmax.py
+```
+
+静态 4096×4096 的候选按两行读取交错分数，在同一个 SIMD 循环内完成缩放、更新行最大值、求指数和 FP16 概率打包。原三级 Q 驻留路径用两遍分数扫描，中间把缩放后的分数写回 UB。候选沿用在线归一化、概率布局和原始 Q/K/V 输入。脚本先校验 SDPA，再跑 8 对 AB/BA，以配对中位延迟降低 2% 为门槛。实际编译、精度和收益待真机验证。

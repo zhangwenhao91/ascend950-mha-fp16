@@ -45,6 +45,7 @@ def flash_attention_fwd(
     pretransposed_v=False,
     keep_q_in_l0=None,
     load_v_before_softmax=False,
+    fused_softmax_rows=False,
 ):
     tiling = tiling or FwdTiling()
 
@@ -86,6 +87,10 @@ def flash_attention_fwd(
         assert isinstance(q_len, int) and isinstance(kv_len, int), "Resident Q requires static lengths."
         assert (q_len, kv_len) == (4096, 4096), "Resident Q is only enabled for 4096×4096."
         assert not manual_schedule and not return_lse, "Resident Q requires the automatic forward schedule."
+    if fused_softmax_rows:
+        assert keep_q_in_l0 and not (pretransposed_v or load_v_before_softmax), (
+            "Fused softmax requires the resident-Q baseline schedule."
+        )
     if load_v_before_softmax:
         assert keep_q_in_l0 and not pretransposed_v, "Early V load requires resident Q and the original V layout."
 
@@ -131,31 +136,46 @@ def flash_attention_fwd(
 
             S.vsts(old_m_ub[0], S.vld(m_ub[0], "NORM"), softmax_full, "NORM_B32")
 
+            if not fused_softmax_rows:
+                for r in range(0, ROWS, 2):
+                    s00 = S.vmuls(S.vld(S_ub[r, 0], "NORM"), T.float32(scale), softmax_full)
+                    s01 = S.vmuls(S.vld(S_ub[r, VL], "NORM"), T.float32(scale), softmax_full)
+                    s10 = S.vmuls(S.vld(S_ub[r + 1, 0], "NORM"), T.float32(scale), softmax_full)
+                    s11 = S.vmuls(S.vld(S_ub[r + 1, VL], "NORM"), T.float32(scale), softmax_full)
+                    S.vsts(S_ub[r, 0], s00, softmax_full, "NORM_B32")
+                    S.vsts(S_ub[r, VL], s01, softmax_full, "NORM_B32")
+                    S.vsts(S_ub[r + 1, 0], s10, softmax_full, "NORM_B32")
+                    S.vsts(S_ub[r + 1, VL], s11, softmax_full, "NORM_B32")
+
+                    max0 = S.vcmax(S.vmax(s00, s01, softmax_full), softmax_full)
+                    max1 = S.vcmax(S.vmax(s10, s11, softmax_full), softmax_full)
+                    S.vsts(m_ub[r], max0, softmax_one, "ONEPT_B32")
+                    S.vsts(m_ub[r + 1], max1, softmax_one, "ONEPT_B32")
+
+                S.mem_bar("VST_VLD")
+                merged_max = S.vmax(S.vld(m_ub[0], "NORM"), S.vld(old_m_ub[0], "NORM"), softmax_full)
+                S.vsts(m_ub[0], merged_max, softmax_full, "NORM_B32")
+                S.mem_bar("VST_VLD")
+
             for r in range(0, ROWS, 2):
-                s00 = S.vmuls(S.vld(S_ub[r, 0], "NORM"), T.float32(scale), softmax_full)
-                s01 = S.vmuls(S.vld(S_ub[r, VL], "NORM"), T.float32(scale), softmax_full)
-                s10 = S.vmuls(S.vld(S_ub[r + 1, 0], "NORM"), T.float32(scale), softmax_full)
-                s11 = S.vmuls(S.vld(S_ub[r + 1, VL], "NORM"), T.float32(scale), softmax_full)
-                S.vsts(S_ub[r, 0], s00, softmax_full, "NORM_B32")
-                S.vsts(S_ub[r, VL], s01, softmax_full, "NORM_B32")
-                S.vsts(S_ub[r + 1, 0], s10, softmax_full, "NORM_B32")
-                S.vsts(S_ub[r + 1, VL], s11, softmax_full, "NORM_B32")
-
-                max0 = S.vcmax(S.vmax(s00, s01, softmax_full), softmax_full)
-                max1 = S.vcmax(S.vmax(s10, s11, softmax_full), softmax_full)
-                S.vsts(m_ub[r], max0, softmax_one, "ONEPT_B32")
-                S.vsts(m_ub[r + 1], max1, softmax_one, "ONEPT_B32")
-
-            S.mem_bar("VST_VLD")
-            merged_max = S.vmax(S.vld(m_ub[0], "NORM"), S.vld(old_m_ub[0], "NORM"), softmax_full)
-            S.vsts(m_ub[0], merged_max, softmax_full, "NORM_B32")
-            S.mem_bar("VST_VLD")
-
-            for r in range(0, ROWS, 2):
-                max0 = S.vld(m_ub[r], "BRC_B32")
-                max1 = S.vld(m_ub[r + 1], "BRC_B32")
-                p00, p01 = S.vld2(S_ub[r, 0], "DINTLV_B32")
-                p10, p11 = S.vld2(S_ub[r + 1, 0], "DINTLV_B32")
+                if fused_softmax_rows:
+                    raw00, raw01 = S.vld2(S_ub[r, 0], "DINTLV_B32")
+                    raw10, raw11 = S.vld2(S_ub[r + 1, 0], "DINTLV_B32")
+                    p00 = S.vmuls(raw00, T.float32(scale), softmax_full)
+                    p01 = S.vmuls(raw01, T.float32(scale), softmax_full)
+                    p10 = S.vmuls(raw10, T.float32(scale), softmax_full)
+                    p11 = S.vmuls(raw11, T.float32(scale), softmax_full)
+                    tile_max0 = S.vdupv(S.vcmax(S.vmax(p00, p01, softmax_full), softmax_full))
+                    tile_max1 = S.vdupv(S.vcmax(S.vmax(p10, p11, softmax_full), softmax_full))
+                    max0 = S.vmax(tile_max0, S.vld(m_ub[r], "BRC_B32"), softmax_full)
+                    max1 = S.vmax(tile_max1, S.vld(m_ub[r + 1], "BRC_B32"), softmax_full)
+                    S.vsts(m_ub[r], max0, softmax_one, "ONEPT_B32")
+                    S.vsts(m_ub[r + 1], max1, softmax_one, "ONEPT_B32")
+                else:
+                    max0 = S.vld(m_ub[r], "BRC_B32")
+                    max1 = S.vld(m_ub[r + 1], "BRC_B32")
+                    p00, p01 = S.vld2(S_ub[r, 0], "DINTLV_B32")
+                    p10, p11 = S.vld2(S_ub[r + 1, 0], "DINTLV_B32")
                 e00 = S.vexpdif(p00, max0, softmax_full)
                 e10 = S.vexpdif(p10, max1, softmax_full)
                 e01 = S.vexpdif(p01, max0, softmax_full)
