@@ -29,22 +29,48 @@ def logical_loop_window(lines, line, start, count):
     # The pipelined QK/PV guards each cover 32 consecutive schedule ticks.
     # Their different lower bounds shift the same logical KV tile in time.
     indent = len(lines[line - 1]) - len(lines[line - 1].lstrip())
-    guard = next(
-        (text.strip() for text in reversed(lines[:line - 1])
-         if text.strip() and len(text) - len(text.lstrip()) < indent),
-        "",
-    )
-    identifier = r"[A-Za-z_]\w*"
-    upper = re.search(rf"\b({identifier})\s*<\s*(\d+)\b", guard)
-    lower = re.search(rf"\b(\d+)\s*<=\s*({identifier})\b", guard)
-    if (
-        not guard.startswith("if ") or not guard.endswith("{")
-        or upper is None or lower is None or upper[1] != lower[2]
-        or int(upper[2]) - int(lower[1]) != KV_TILES
-    ):
+    guards = []
+    for text in reversed(lines[:line - 1]):
+        header = text.strip()
+        width = len(text) - len(text.lstrip())
+        if not header or width >= indent:
+            continue
+        indent = width
+        loop = re.fullmatch(
+            r"for\s*\(\s*\w+\s+(\w+)\s*=\s*(\d+)\s*;\s*\1\s*<\s*(\d+)\s*;"
+            r"\s*(?:\+\+\1|\1\+\+)\s*\)\s*\{", header,
+        )
+        if loop:
+            break
+        if not header.startswith("if ") or not header.endswith("{"):
+            break
+        guards.append(header[3:-1])
+    else:
+        loop = None
+    if loop is None:
         raise ValueError("Could not verify a 32-tile schedule guard around MMAD")
-    origin = int(lower[1])
-    return f"({origin + start} <= {upper[1]} && {upper[1]} < {origin + start + count})"
+    var, origin, end = loop[1], int(loop[2]), int(loop[3])
+    for guard in guards:
+        if "||" in guard:
+            raise ValueError("Unsupported disjunction in MMAD schedule guard")
+        for atom in guard.replace("(", "").replace(")", "").split("&&"):
+            match = re.fullmatch(r"\s*(\w+)\s*(<=|>=|<|>)\s*(\w+)\s*", atom)
+            if not match:
+                raise ValueError("Unsupported comparison in MMAD schedule guard")
+            left, op, right = match.groups()
+            if right == var:
+                left, right = right, left
+                op = {"<": ">", "<=": ">=", ">": "<", ">=": "<="}[op]
+            if left != var or not right.isdecimal():
+                raise ValueError("Unsupported operand in MMAD schedule guard")
+            bound = int(right)
+            if op in (">", ">="):
+                origin = max(origin, bound + (op == ">"))
+            else:
+                end = min(end, bound + (op == "<="))
+    if end - origin != KV_TILES:
+        raise ValueError("Could not verify a 32-tile schedule guard around MMAD")
+    return f"({origin + start} <= {var} && {var} < {origin + start + count})"
 
 
 def instrument(source, window_start, window_tiles):
@@ -94,7 +120,11 @@ def worker(raw, buffers, window_start, window_tiles):
     def postprocess(source, target):
         if SYMBOL not in source:
             return source
-        marked = instrument(source, window_start, window_tiles)
+        try:
+            marked = instrument(source, window_start, window_tiles)
+        except ValueError:
+            (raw / "unparsed_kernel.asc").write_text(source, encoding="utf-8")
+            raise
         (raw / "marked_kernel.asc").write_text(marked, encoding="utf-8")
         return marked
 
@@ -166,6 +196,8 @@ def capture(msprof, raw, buffers, window_start, window_tiles):
     ]
     with (raw / "msprof.log").open("wb") as log:
         run = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, check=False)
+    if (raw / "unparsed_kernel.asc").is_file():
+        return {"status": "unsupported_generated_schedule"}
     if run.returncode:
         return {"status": "msprof_or_worker_failed", "exit_code": run.returncode}
     traces = list(raw.rglob("trace.json")) + list(raw.rglob("trace.json.gz"))
