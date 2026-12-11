@@ -249,6 +249,14 @@ python compare_mha_pr42_balance.py
 python compare_mha_defaults.py
 ```
 
+#### 完整 Q 块直接输出实验
+
+```bash
+python compare_mha_direct_full_q.py
+```
+
+在 28 核静态 4096×4096 上，以已验收的默认派发为基线。候选让 8 个完整 Q 块写最终输出，合并 kernel 只处理 24 个跨核 Q 块。按 FP32 元素数估算，8 个完整块少写和少读各 512 KiB 的部分结果，并省去这些块的 LSE 计算。候选沿用 P2 的 QK 路径。脚本先做 SDPA，再做 8 对含合并与输出视图开销的无标记 AB/BA，按配对中位延迟降低 2% 判定。
+
 ### 用 Cube 阶段标记对照 P2/P3
 
 ```bash

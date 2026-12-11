@@ -53,6 +53,7 @@ def flash_attention_fwd(
     split_kv=False,
     balance_28=False,
     balanced_cores=None,
+    direct_full_q=False,
 ):
     tiling = tiling or FwdTiling()
 
@@ -118,6 +119,9 @@ def flash_attention_fwd(
         assert return_lse and keep_q_in_l0 and p_buffer_versions == 2 and p_ub_versions == 2
         assert (BR, BC, PIPELINE_STAGES) == (128, 128, 3) and out_dtype == "float32" and num_blocks is None
         assert not (pretransposed_v or load_v_before_softmax or fused_softmax_rows or transpose_v_in_l0)
+    if direct_full_q:
+        assert balanced_cores == 28 and isinstance(q_len, int) and isinstance(kv_len, int)
+        assert (q_len, kv_len) == (4096, 4096)
     if BR == 64:
         assert p_buffer_versions == 2 and p_ub_versions == 2 and keep_q_in_l0
         assert not (pretransposed_v or load_v_before_softmax or fused_softmax_rows or transpose_v_in_l0)
@@ -558,13 +562,15 @@ def flash_attention_fwd(
             else T.dynamic("partial_rows")
         )
     total_tasks = NUM_M_TILES * NUM_KV_BLOCKS
+    output_rows = partial_rows + q_len if direct_full_q else partial_rows
+    output_base_tile = partial_rows // BR if direct_full_q else 0
 
     @T.prim_func
     def main_with_lse(
         Q: T.Buffer((q_len, D), dtype),
         K: T.Buffer((kv_len, D), dtype),
         V: T.Buffer((kv_len, D), dtype),
-        O: T.Buffer((partial_rows, D), out_dtype),
+        O: T.Buffer((output_rows, D), out_dtype),
         LSE: T.Buffer((partial_rows,), accum_dtype),
     ):
         with T.Kernel(launch_blocks) as bx:
@@ -679,11 +685,14 @@ def flash_attention_fwd(
                             row_sum_ub,
                         )
 
-                    store_lse(out_mt, LSE, m_ub, l_ub, row_sum_ub)
-                    if is_cast_out:
-                        O_cast_ub = T.view(O_ub, (ROWS * 2, D), dtype=out_dtype)
-                        finalize_cast(out_mt, O, O_ub, O_cast_ub, l_ub)
+                    if direct_full_q and kv_count == NUM_KV_BLOCKS:
+                        finalize_fp32(output_base_tile + mt, O, O_ub, l_ub)
                     else:
-                        finalize_fp32(out_mt, O, O_ub, l_ub)
+                        store_lse(out_mt, LSE, m_ub, l_ub, row_sum_ub)
+                        if is_cast_out:
+                            O_cast_ub = T.view(O_ub, (ROWS * 2, D), dtype=out_dtype)
+                            finalize_cast(out_mt, O, O_ub, O_cast_ub, l_ub)
+                        else:
+                            finalize_fp32(out_mt, O, O_ub, l_ub)
 
     return main_with_lse
