@@ -51,6 +51,8 @@ P_HANDOFF_REGIONS = {
     39: ("P", "ub_to_l1_ready_wait"),
     40: ("P", "l1_to_l0a"),
 }
+P_SOFTMAX_TAG = 41
+P_TRANSFER_TAG = 42
 MTE1_TRACK = re.compile(r"(?<![A-Z0-9])MTE1(?![A-Z0-9])")
 
 
@@ -59,6 +61,7 @@ def event_slots(expression):
     operators = {
         ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul,
         ast.Mod: operator.mod, ast.BitAnd: operator.and_, ast.BitOr: operator.or_,
+        ast.RShift: operator.rshift,
     }
 
     def evaluate(node, tick):
@@ -196,6 +199,86 @@ def instrument_p_handoff(source, start, count):
         result.append(line)
         result.extend(after[index])
     return "\n".join(result) + "\n"
+
+
+def instrument_p_producer(source, start, count):
+    from compare_mha_split_pv_head import audit_source
+
+    audit_source(source, independent_low_reuse=True)
+    lines = source.splitlines()
+    aiv = next(index for index, line in enumerate(lines) if line.strip().startswith("if ASC_IS_AIV"))
+    copies = [
+        i for i in range(aiv + 1, len(lines) - 1)
+        if lines[i].strip().startswith("asc_copy_ub2l1(")
+        and lines[i + 1].strip().startswith("asc_sync_intra_arrive(PIPE_MTE3,")
+    ]
+    if len(copies) != 1:
+        raise ValueError("Expected a single P UB-to-L1 ready producer")
+    copy = copies[0]
+    ready_flag = event_slots(operands(lines[copy + 1])[1])
+    qk_ready_flags = {
+        event_slots(operands(line)[1])
+        for line in lines[:aiv]
+        if line.strip().startswith("asc_sync_intra_arrive(PIPE_FIX,")
+    }
+    softmax_sites = []
+    for index in range(aiv + 1, len(lines) - 1):
+        line = lines[index].strip()
+        if not re.match(r"\w+_simd_vf_\d+\(", line):
+            continue
+        wait = lines[index - 1].strip()
+        if wait.startswith("asc_sync_intra_wait(PIPE_V,"):
+            flags = event_slots(operands(wait)[1])
+            indent = re.match(r"\s*", lines[index]).group()
+            following = []
+            for statement in lines[index + 1:]:
+                if not statement.startswith(indent):
+                    break
+                following.append(statement.strip())
+            if flags is not None and flags in qk_ready_flags and any(
+                statement.startswith("asc_sync_notify(PIPE_V, PIPE_MTE3,") for statement in following
+            ):
+                softmax_sites.append(index)
+    if ready_flag is None or len(softmax_sites) != 1:
+        raise ValueError("Could not identify the softmax consumer of the QK result")
+    softmax = softmax_sites[0]
+
+    def block(index):
+        indent = len(lines[index]) - len(lines[index].lstrip())
+        first = next(i for i in range(index - 1, aiv, -1)
+                     if lines[i].strip() and len(lines[i]) - len(lines[i].lstrip()) < indent)
+        last = next(i for i in range(index + 1, len(lines))
+                    if lines[i].strip() and len(lines[i]) - len(lines[i].lstrip()) < indent)
+        if not lines[first].strip().startswith("if ") or lines[last].strip() != "}":
+            raise ValueError("Could not verify P producer stage scope")
+        return first, last
+
+    _, softmax_end = block(softmax)
+    copy_start, _ = block(copy)
+    if sum(line.strip().startswith("asc_sync_notify(PIPE_V, PIPE_MTE3,")
+           for line in lines[softmax + 1:softmax_end]) != 1 or sum(
+        line.strip().startswith("asc_sync_wait(PIPE_V, PIPE_MTE3,")
+        for line in lines[copy_start + 1:copy]
+    ) != 1:
+        raise ValueError("Could not verify V-to-MTE3 softmax handoff")
+
+    before, after = defaultdict(list), defaultdict(list)
+    after[aiv].extend(("    int mha_softmax_visit = 0;", "    int mha_p_store_visit = 0;"))
+    for first, last, pipe, tag, counter in (
+        (softmax, softmax, "PIPE_V", P_SOFTMAX_TAG, "mha_softmax_visit"),
+        (copy, copy + 1, "PIPE_MTE3", P_TRANSFER_TAG, "mha_p_store_visit"),
+    ):
+        indent = re.match(r"\s*", lines[first]).group()
+        condition = f"({start} <= {counter} && {counter} < {start + count})"
+        before[first].append(f"{indent}if {condition} {{ bisheng::cce::mark_stamp<{pipe}>({tag | 0x400}); }}")
+        after[last].append(f"{indent}if {condition} {{ bisheng::cce::mark_stamp<{pipe}>({tag | 0xC00}); }}")
+        after[last].append(f"{indent}++{counter};")
+    output = []
+    for index, line in enumerate(lines):
+        output.extend(before[index])
+        output.append(line)
+        output.extend(after[index])
+    return "\n".join(output) + "\n"
 
 
 def instrument_pv_ready(source, occurrence_window=None):
@@ -417,7 +500,7 @@ def instrument(source, window_start, window_tiles, occurrence_window=False, spli
     return "\n".join(injected) + "\n"
 
 
-def worker(raw, buffers, window_start, window_tiles, pv_ready=False, long_forward=False, split_pv_head=False, independent_low_reuse=False, p_handoff=False):
+def worker(raw, buffers, window_start, window_tiles, pv_ready=False, long_forward=False, split_pv_head=False, independent_low_reuse=False, p_handoff=False, p_producer=False):
     import tilelang
     from tilelang.ascend.callback import register_ascend_postproc
     from test_mha_fp16 import compile_mha, make_inputs, torch
@@ -432,7 +515,9 @@ def worker(raw, buffers, window_start, window_tiles, pv_ready=False, long_forwar
             if independent_low_reuse:
                 from compare_mha_split_pv_head import separate_low_reuse
                 source = separate_low_reuse(source)
-            if p_handoff:
+            if p_producer:
+                marked = instrument_p_producer(source, window_start, window_tiles)
+            elif p_handoff:
                 marked = instrument_p_handoff(source, window_start, window_tiles)
             elif pv_ready and split_pv_head:
                 marked = instrument_split_low_ready(source, window_start, window_tiles, independent_low_reuse)
@@ -553,7 +638,57 @@ def summarize(trace, window_tiles, pv_ready=False, marked_tags=None, long_forwar
     }
 
 
-def capture(msprof, raw, buffers, window_start, window_tiles, pv_ready=False, long_forward=False, split_pv_head=False, independent_low_reuse=False, p_handoff=False):
+def summarize_p_producer(trace, count):
+    by_process = defaultdict(lambda: defaultdict(lambda: defaultdict(list)))
+    for event in trace_events(trace):
+        if event.get("ph") != "X" or event.get("name") not in (f"Region{P_SOFTMAX_TAG}", f"Region{P_TRANSFER_TAG}"):
+            continue
+        tag = int(event["name"][6:])
+        begin, duration = float(event["ts"]), float(event["dur"])
+        if math.isfinite(begin) and math.isfinite(duration) and duration > 0:
+            by_process[event["pid"]][tag][event["tid"]].append((begin, begin + duration))
+
+    totals = defaultdict(list)
+    matched = 0
+    for regions in by_process.values():
+        softmax_tracks = regions[P_SOFTMAX_TAG]
+        transfer_tracks = regions[P_TRANSFER_TAG]
+        # Pair only unambiguous Vector/MTE3 tracks in the same trace process.
+        if len(softmax_tracks) != 1 or len(transfer_tracks) != 1:
+            continue
+        softmax = sorted(next(iter(softmax_tracks.values())))
+        transfer = sorted(next(iter(transfer_tracks.values())))
+        if len(softmax) != count or len(transfer) != count:
+            continue
+        if any(softmax_end > copy_start for (_, softmax_end), (copy_start, _) in zip(softmax, transfer)):
+            continue
+        matched += 1
+        for name, intervals in (
+            ("qk_ready_to_softmax_done", [end - start for start, end in softmax]),
+            ("softmax_done_to_ub_to_l1_start", [start - end for (_, end), (start, _) in zip(softmax, transfer)]),
+            ("ub_to_l1_start_to_ready", [end - start for start, end in transfer]),
+            ("softmax_done_to_ready", [end - softmax_end for (_, softmax_end), (_, end) in zip(softmax, transfer)]),
+        ):
+            totals[name].append(math.fsum(intervals))
+    return {
+        "status": "ok" if matched else "no_complete_p_producer_pairs",
+        "processes_with_regions": len(by_process),
+        "complete_producer_pairs": matched,
+        "regions_seen": {
+            name: sum(len(events) for regions in by_process.values() for events in regions[tag].values())
+            for name, tag in (("softmax", P_SOFTMAX_TAG), ("ub_to_l1", P_TRANSFER_TAG))
+        },
+        "phases": {
+            name: {
+                "median_total_us_per_complete_pair": round(median(values), 6),
+                "max_total_us_per_complete_pair": round(max(values), 6),
+            }
+            for name, values in totals.items()
+        },
+    }
+
+
+def capture(msprof, raw, buffers, window_start, window_tiles, pv_ready=False, long_forward=False, split_pv_head=False, independent_low_reuse=False, p_handoff=False, p_producer=False):
     raw.mkdir(mode=0o700, parents=True)
     command = [
         msprof, "op", "--aic-metrics=Default,PipeTimeline", f"--kernel-name={SYMBOL}",
@@ -571,6 +706,8 @@ def capture(msprof, raw, buffers, window_start, window_tiles, pv_ready=False, lo
         command.append("--independent-low-reuse")
     if p_handoff:
         command.append("--p-handoff")
+    if p_producer:
+        command.append("--p-producer")
     with (raw / "msprof.log").open("wb") as log:
         run = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, check=False)
     if (raw / "unparsed_kernel.asc").is_file():
@@ -587,6 +724,8 @@ def capture(msprof, raw, buffers, window_start, window_tiles, pv_ready=False, lo
     if len(traces) != 1:
         return {"status": "missing_or_ambiguous_trace"}
     try:
+        if p_producer:
+            return summarize_p_producer(traces[0], window_tiles)
         marked_tags = None
         if long_forward and not pv_ready:
             source = (raw / "marked_kernel.asc").read_text(encoding="utf-8")
@@ -612,7 +751,10 @@ def main():
     parser.add_argument("--split-pv-head", action="store_true", help="profile the split PV candidate")
     parser.add_argument("--independent-low-reuse", action="store_true", help="separate the low V and P reuse events")
     parser.add_argument("--p-handoff", action="store_true", help="measure P reuse, readiness, and copy on MTE1")
+    parser.add_argument("--p-producer", action="store_true", help="measure P softmax and UB-to-L1 producer timing")
     args = parser.parse_args()
+    if args.p_producer and (not args.independent_low_reuse or args.pv_ready):
+        parser.error("--p-producer requires --independent-low-reuse and its own capture")
     if args.p_handoff and not (args.pv_ready and args.independent_low_reuse):
         parser.error("--p-handoff requires --pv-ready and --independent-low-reuse")
     if args.independent_low_reuse and not args.split_pv_head:
@@ -628,7 +770,7 @@ def main():
             parser.error("worker requires --buffers")
         worker(
             args.worker, args.buffers, args.window_start, args.window_tiles, args.pv_ready,
-            args.long_forward, args.split_pv_head, args.independent_low_reuse, args.p_handoff,
+            args.long_forward, args.split_pv_head, args.independent_low_reuse, args.p_handoff, args.p_producer,
         )
         return 0
 
@@ -643,6 +785,7 @@ def main():
             pv_ready=args.pv_ready, long_forward=True, split_pv_head=args.split_pv_head,
             independent_low_reuse=args.independent_low_reuse,
             p_handoff=args.p_handoff,
+            p_producer=args.p_producer,
         )
         summary = {
             "case": "dynamic_65536_65536_fp16",
@@ -653,7 +796,9 @@ def main():
         }
         if args.independent_low_reuse:
             summary["independent_low_reuse"] = True
-        if args.p_handoff:
+        if args.p_producer:
+            summary["measurement"] = "forward_p_producer_occurrence_window"
+        elif args.p_handoff:
             summary["measurement"] = "forward_p_mte1_handoff_occurrence_window"
             summary["pv_cube_signal_producer"] = "P"
         elif args.pv_ready and "phases" in result:
