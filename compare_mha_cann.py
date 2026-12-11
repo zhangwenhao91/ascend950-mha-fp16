@@ -3,6 +3,7 @@
 import argparse
 import json
 import math
+from pathlib import Path
 from statistics import median
 
 from compare_mha_stages import compare
@@ -46,6 +47,8 @@ def main():
         "--profile-long", action="store_true",
         help="run only 16K/32K/64K and add device task timing and pipe utilization",
     )
+    parser.add_argument("--profile-stages", action="store_true", help="capture separate 64K forward/merge device times")
+    parser.add_argument("--profile-output", type=Path, default=Path("local-profile-cann-stages"))
     args = parser.parse_args()
     if args.pairs < 2 or args.pairs % 2 or args.warmup < 0 or args.repeat < 1:
         parser.error("require even --pairs >= 2, --warmup >= 0 and --repeat >= 1")
@@ -56,7 +59,9 @@ def main():
     static, static_dispatch = compile_default_mha(False)
     dynamic, dynamic_dispatch = compile_default_mha(True)
     scale = 1.0 / math.sqrt(HEAD_DIM)
-    if args.profile_long:
+    if args.profile_stages:
+        cases = [(65536, 65536, dynamic, dynamic_dispatch)]
+    elif args.profile_long:
         cases = [(n, n, dynamic, dynamic_dispatch) for n in LONG_LENGTHS if n >= 16384]
     else:
         cases = [(q, k, static, static_dispatch) for q, k in STATIC_SHAPES]
@@ -109,7 +114,27 @@ def main():
             compare(cann, current, latency_us, args.pairs, labels=("cann", "default"))
             if args.profile_long:
                 profile_long_case(cann, current, q_len, kv_len, min(args.repeat, 10))
-        except (RuntimeError, AssertionError, ValueError) as error:
+            if args.profile_stages:
+                from profile_mha_stages import collect_stage_profiles
+
+                args.profile_output.mkdir(mode=0o700, parents=True, exist_ok=False)
+                stages = collect_stage_profiles(
+                    cann, current, torch, torch_npu.profiler, args.profile_output / "raw", min(args.repeat, 10),
+                )
+                complete = all(
+                    stages["default"].get(stage, {}).get("tasks_per_capture") == [min(args.repeat, 10)] * 4
+                    for stage in ("forward", "merge")
+                )
+                summary = {
+                    "q": q_len, "kv": kv_len,
+                    "status": "ok" if complete and "unattributed" not in stages["default"] else "incomplete_attribution",
+                    "stages": stages,
+                }
+                serialized = json.dumps(summary, allow_nan=False)
+                (args.profile_output / "summary.json").write_text(serialized + "\n", encoding="utf-8")
+                print("DEVICE_STAGES " + serialized, flush=True)
+                failed |= summary["status"] != "ok"
+        except (OSError, RuntimeError, AssertionError, ValueError) as error:
             failed = True
             print(f"CASE FAILED {label} {error}", flush=True)
 

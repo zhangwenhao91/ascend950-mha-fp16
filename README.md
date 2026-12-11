@@ -271,6 +271,8 @@ python compare_mha_cann.py
 
 长序列诊断使用 `python compare_mha_cann.py --profile-long`。该模式只跑 16K、32K、64K，保留校验和端到端对照，并额外输出 `DEVICE_PROFILE` 脱敏行。设备时间是每次调用内各设备任务耗时之和，包含所需的合并。管线计数器是工具返回的周期占比汇总，可用来对比执行组成。设备任务之和与同步墙钟各有自己的计时口径。
 
+`python compare_mha_cann.py --profile-stages` 单独跑 64K，在同一次默认路径调用中采集前向和合并的设备任务耗时。脚本根据任务名归因，并检查每次采集的任务数量。结果写入 `local-profile-cann-stages/summary.json`，原始 profiler 文件留在 `raw/`。重跑可用 `--profile-output` 指定新目录。
+
 ### 用 Cube 阶段标记对照 P2/P3
 
 ```bash
