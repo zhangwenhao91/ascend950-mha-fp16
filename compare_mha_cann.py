@@ -1,7 +1,9 @@
 """Compare the default FP16 MHA path with CANN fused attention."""
 
 import argparse
+import json
 import math
+from statistics import median
 
 from compare_mha_stages import compare
 from compare_mha_v_transpose import synchronized_latency_us
@@ -9,6 +11,30 @@ from mha_dispatch import compile_default_mha
 
 
 LONG_LENGTHS = (8192, 16384, 32768, 65536)
+PIPE_FIELDS = (
+    "aic_mad", "aic_scalar", "aic_mte1", "aic_mte2", "aic_fixpipe",
+    "aiv_vec", "aiv_scalar", "aiv_mte2", "aiv_mte3",
+)
+
+
+def profile_long_case(cann, current, q_len, kv_len, repeat):
+    from tilelang.profiler import do_bench
+
+    samples = {"cann": [], "default": []}
+    variants = (("cann", cann), ("default", current))
+    for order in (variants, variants[::-1], variants, variants[::-1]):
+        for name, run in order:
+            result = do_bench(run, backend="msprof_detail", _n_warmup=5, _n_repeat=repeat)
+            samples[name].append(result)
+    summary = {"q": q_len, "kv": kv_len, "repeat": repeat}
+    for variant, profiles in samples.items():
+        item = {"device_task_sum_median_us": median(p.dur_us for p in profiles)}
+        item["pipe_ratio_medians"] = {
+            field: median(getattr(p, field) for p in profiles)
+            for field in PIPE_FIELDS if all(hasattr(p, field) for p in profiles)
+        }
+        summary[variant] = item
+    print("DEVICE_PROFILE " + json.dumps(summary, allow_nan=False), flush=True)
 
 
 def main():
@@ -16,6 +42,10 @@ def main():
     parser.add_argument("--pairs", type=int, default=8)
     parser.add_argument("--warmup", type=int, default=10)
     parser.add_argument("--repeat", type=int, default=50)
+    parser.add_argument(
+        "--profile-long", action="store_true",
+        help="run only 16K/32K/64K and add device task timing and pipe utilization",
+    )
     args = parser.parse_args()
     if args.pairs < 2 or args.pairs % 2 or args.warmup < 0 or args.repeat < 1:
         parser.error("require even --pairs >= 2, --warmup >= 0 and --repeat >= 1")
@@ -26,9 +56,12 @@ def main():
     static, static_dispatch = compile_default_mha(False)
     dynamic, dynamic_dispatch = compile_default_mha(True)
     scale = 1.0 / math.sqrt(HEAD_DIM)
-    cases = [(q, k, static, static_dispatch) for q, k in STATIC_SHAPES]
-    cases += [(q, k, dynamic, dynamic_dispatch) for q, k in DYNAMIC_SHAPES]
-    cases += [(n, n, dynamic, dynamic_dispatch) for n in LONG_LENGTHS]
+    if args.profile_long:
+        cases = [(n, n, dynamic, dynamic_dispatch) for n in LONG_LENGTHS if n >= 16384]
+    else:
+        cases = [(q, k, static, static_dispatch) for q, k in STATIC_SHAPES]
+        cases += [(q, k, dynamic, dynamic_dispatch) for q, k in DYNAMIC_SHAPES]
+        cases += [(n, n, dynamic, dynamic_dispatch) for n in LONG_LENGTHS]
     failed = False
 
     for q_len, kv_len, kernel, dispatch in cases:
@@ -74,6 +107,8 @@ def main():
                 flush=True,
             )
             compare(cann, current, latency_us, args.pairs, labels=("cann", "default"))
+            if args.profile_long:
+                profile_long_case(cann, current, q_len, kv_len, min(args.repeat, 10))
         except (RuntimeError, AssertionError, ValueError) as error:
             failed = True
             print(f"CASE FAILED {label} {error}", flush=True)
