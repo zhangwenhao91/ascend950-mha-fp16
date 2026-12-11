@@ -13,7 +13,7 @@ from statistics import median
 import subprocess
 import sys
 
-from analyze_cube_waits import CUBE_TRACK, inspect_source, operands
+from analyze_cube_waits import CUBE_TRACK, CUBE_WAIT, inspect_source, operands
 from diagnose_static_overlap import trace_events
 
 
@@ -195,9 +195,22 @@ def instrument(source, window_start, window_tiles, occurrence_window=False):
         after[aic_open].extend(("    int mha_qk_visit = 0;", "    int mha_pv_visit = 0;"))
     for line, phase in sites.items():
         first_wait = line
-        while waits.get(first_wait - 1) == phase:
-            first_wait -= 1
-        has_wait = aic_open < first_wait < line
+        wait_end = line
+        if occurrence_window:
+            # Dynamic lowering emits pure quotient/remainder temporaries between
+            # the Cube waits and MMAD. Stay in the same block and bracket only waits.
+            while first_wait > aic_open + 1 and re.fullmatch(
+                r"int(?:32|64)_t r(?:mod|div)_\d+ = [^;{}]+;",
+                lines[first_wait - 2].strip(),
+            ):
+                first_wait -= 1
+            wait_end = first_wait
+            while first_wait > aic_open + 1 and CUBE_WAIT.match(lines[first_wait - 2].strip()):
+                first_wait -= 1
+        else:
+            while waits.get(first_wait - 1) == phase:
+                first_wait -= 1
+        has_wait = aic_open < first_wait < wait_end
         if not has_wait and not occurrence_window:
             raise ValueError(f"No contiguous Cube dependency waits found for {phase}")
         if occurrence_window:
@@ -208,7 +221,7 @@ def instrument(source, window_start, window_tiles, occurrence_window=False):
         wait_tag, mma_tag = (11, 12) if phase == "QK" else (21, 22)
         if has_wait:
             before[first_wait].append(marker(first_wait, wait_tag, condition))
-            before[line].append(marker(line, wait_tag, condition, stop=True))
+            before[wait_end].append(marker(wait_end, wait_tag, condition, stop=True))
         before[line].append(marker(line, mma_tag, condition))
         after[line].append(marker(line, mma_tag, condition, stop=True))
         if occurrence_window:
