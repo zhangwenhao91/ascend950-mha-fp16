@@ -9,7 +9,7 @@ from compare_mha_v_transpose import synchronized_latency_us
 from mha_dispatch import compile_default_mha
 
 
-def audit_source(source):
+def audit_source(source, independent_low_reuse=False):
     """Require the verified three-slot layout and overlap-capable wait order."""
     lines = source.splitlines()
     copies = {}
@@ -55,20 +55,109 @@ def audit_source(source):
         if expected_width != "64":
             raise ValueError("Expected a 64-column PV MMAD for each half")
         forward = f"PIPE_MTE1, PIPE_M, static_cast<event_t>({event})"
-        reverse = f"PIPE_M, PIPE_MTE1, static_cast<event_t>({event})"
+        reuse_event = 7 if independent_low_reuse and slot == low else event
+        reverse = f"PIPE_M, PIPE_MTE1, static_cast<event_t>({reuse_event})"
         if lines[copy].strip() != f"asc_sync_notify({forward});":
             raise ValueError("Missing V half-copy completion signal")
         if not any(line.strip() == f"asc_sync_wait({forward});" for line in lines[copy:mma]):
             raise ValueError("PV MMAD does not wait for its V half-copy")
-        release_block = lines[mmads[high]:mmads[high] + 4]
+        release_site = mma if independent_low_reuse and slot == low else mmads[high]
+        release_block = lines[release_site:release_site + 4]
         before_copy = lines[(mmads[high] if slot == low else 0):copy - 1]
         if not any(line.strip() == f"asc_sync_notify({reverse});" for line in release_block):
             raise ValueError("Missing Cube release signal for the V half-slot")
         if not any(line.strip() == f"asc_sync_wait({reverse});" for line in before_copy):
             raise ValueError("Missing MTE1 reuse wait for the V half-slot")
+    if independent_low_reuse:
+        p_release = "asc_sync_notify(PIPE_M, PIPE_MTE1, static_cast<event_t>(1));"
+        p_wait = "asc_sync_wait(PIPE_M, PIPE_MTE1, static_cast<event_t>(1));"
+        if p_release not in [line.strip() for line in lines[mmads[high]:mmads[high] + 4]]:
+            raise ValueError("Missing P release after high PV")
+        if p_wait not in [line.strip() for line in lines[copies[low]:mmads[low]]]:
+            raise ValueError("Expected low V copy before the P reuse wait")
     if stages[high] != stages[low] + 1:
         raise ValueError(f"PV half stages are not consecutive: low={stages[low]} high={stages[high]}")
     return {mmads[0]: "QK", mmads[low]: "PV", mmads[high]: "PV_high"}
+
+
+def separate_low_reuse(source):
+    """Rewrite audited AscendC only when the low V and P guards are equivalent."""
+    sites = audit_source(source)
+    lines = source.splitlines()
+    low = next(index for index, phase in sites.items() if phase == "PV") - 1
+    high = next(index for index, phase in sites.items() if phase == "PV_high") - 1
+    slot = operands(lines[low])[2]
+    copy = next(index for index, line in enumerate(lines[:low])
+                if line.strip().startswith("asc_copy_l12l0b(") and operands(line)[0] == slot)
+    old_pair = "PIPE_M, PIPE_MTE1, static_cast<event_t>(1)"
+    new_pair = "PIPE_M, PIPE_MTE1, static_cast<event_t>(7)"
+    if any(re.search(r"asc_sync_(?:notify|wait)\(PIPE_M, PIPE_MTE1,", line)
+           and not re.search(r"static_cast<event_t>\([0-6]\)\);$", line.strip()) for line in lines):
+        raise ValueError("Cannot reserve a free PIPE_M to PIPE_MTE1 event")
+    waits = [index for index, line in enumerate(lines) if line.strip() == f"asc_sync_wait({old_pair});"]
+    signals = [index for index, line in enumerate(lines) if line.strip() == f"asc_sync_notify({old_pair});"]
+    if len(waits) != 2 or len(signals) != 2 or not signals[0] < high < signals[1] < waits[0] < copy < low < waits[1]:
+        raise ValueError("Unexpected shared P/V reuse event lifecycle")
+    p_wait, drain = waits
+    init = signals[0]
+    indentation = lines[copy][:len(lines[copy]) - len(lines[copy].lstrip())]
+
+    def enclosing_guard(index):
+        return next(i for i in range(index - 1, -1, -1)
+                    if lines[i].strip() and not lines[i].startswith(indentation))
+
+    p_guard, v_guard = enclosing_guard(p_wait), enclosing_guard(copy)
+    scalar = re.compile(r"int(?:32|64)_t (r(?:mod|div)_\d+) = ([^;{}]+);")
+    scalars = {}
+    for line in lines[:v_guard]:
+        match = scalar.fullmatch(line.strip())
+        if match:
+            scalars[match[1]] = match[2]
+
+    def expanded_guard(index):
+        guard = lines[index].strip()
+        for _ in range(8):
+            expanded = re.sub(r"\br(?:mod|div)_\d+\b", lambda match: f"({scalars[match[0]]})", guard)
+            if expanded == guard:
+                return guard
+            guard = expanded
+        raise ValueError("Could not resolve generated stage guard temporaries")
+
+    if expanded_guard(p_guard) != expanded_guard(v_guard):
+        raise ValueError("P and low V stages have different guards")
+    moved = lines[v_guard + 1:copy + 2]
+    definitions = set()
+    available = {match[1] for line in lines[:p_wait] if (match := scalar.fullmatch(line.strip()))}
+    readiness_count = 0
+    for line in moved:
+        statement = line.strip()
+        match = scalar.fullmatch(statement)
+        expression = match[2] if match else statement
+        if set(re.findall(r"\br(?:mod|div)_\d+\b", expression)) - available:
+            raise ValueError("Low V copy depends on a temporary unavailable before P")
+        if match:
+            definitions.add(match[1])
+            available.add(match[1])
+        elif statement.startswith("asc_sync_wait(PIPE_MTE2, PIPE_MTE1,"):
+            readiness_count += 1
+        elif not statement.startswith(("asc_copy_l12l0b(", "asc_sync_notify(PIPE_MTE1, PIPE_M,")):
+            raise ValueError("Unexpected operation before low V copy")
+    if readiness_count != 1 or definitions.intersection(re.findall(r"\br(?:mod|div)_\d+\b", "\n".join(lines[copy + 2:]))):
+        raise ValueError("Low V copy temporaries escape the relocated block")
+    insertions = {
+        init + 1: [lines[init].replace(old_pair, new_pair)],
+        drain + 1: [lines[drain].replace(old_pair, new_pair)],
+        p_wait: [lines[p_wait].replace(old_pair, new_pair), *moved],
+        low + 1: [f"{indentation}asc_sync_notify({new_pair});"],
+    }
+    result = []
+    for index, line in enumerate(lines):
+        result.extend(insertions.get(index, []))
+        if not v_guard < index <= copy + 1:
+            result.append(line)
+    candidate = "\n".join(result) + "\n"
+    audit_source(candidate, independent_low_reuse=True)
+    return candidate
 
 
 def main():
@@ -76,6 +165,7 @@ def main():
     parser.add_argument("--pairs", type=int, default=8)
     parser.add_argument("--warmup", type=int, default=10)
     parser.add_argument("--repeat", type=int, default=30)
+    parser.add_argument("--independent-low-reuse", action="store_true")
     args = parser.parse_args()
     if args.pairs < 2 or args.pairs % 2 or args.warmup < 1 or args.repeat < 1:
         parser.error("use an even pair count of at least 2 and positive warmup/repeat counts")
@@ -95,7 +185,8 @@ def main():
     reference = torch.nn.functional.scaled_dot_product_attention(
         q[rows].cpu().float()[None, None], k.cpu().float()[None, None], v.cpu().float()[None, None],
     ).reshape(len(rows), q.shape[-1])
-    labels = ("baseline", "split_pv_head")
+    candidate_label = "independent_low_reuse" if args.independent_low_reuse else "split_pv_head"
+    labels = ("baseline", candidate_label)
     check_output(baseline(q, k, v)[rows], reference, len(rows), "baseline sampled SDPA")
     tilelang.disable_cache()
     audited = False
@@ -103,7 +194,10 @@ def main():
     def verify_generated_source(source, target):
         nonlocal audited
         if "asc_mmad(" in source:
-            audit_source(source)
+            if args.independent_low_reuse:
+                source = separate_low_reuse(source)
+            else:
+                audit_source(source)
             audited = True
         return source
 
@@ -111,8 +205,10 @@ def main():
     output = candidate(q, k, v)
     if not audited:
         raise RuntimeError("Candidate code generation did not run the L0B audit")
-    check_output(output[rows], reference, len(rows), "split_pv_head sampled SDPA")
+    check_output(output[rows], reference, len(rows), f"{candidate_label} sampled SDPA")
     print("AUDIT PASS K=32KiB V_low=16KiB V_high=16KiB")
+    if args.independent_low_reuse:
+        print("AUDIT PASS low V release follows low MMAD, low V copy precedes P reuse wait")
 
     def latency_us(kernel):
         return synchronized_latency_us(lambda: kernel(q, k, v), torch.npu.synchronize, args.warmup, args.repeat)

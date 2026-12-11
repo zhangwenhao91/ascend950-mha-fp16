@@ -91,10 +91,10 @@ def probability_ready_slots(lines):
     return slots
 
 
-def instrument_split_low_ready(source, start, count):
+def instrument_split_low_ready(source, start, count, independent_low_reuse=False):
     from compare_mha_split_pv_head import audit_source
 
-    sites = audit_source(source)
+    sites = audit_source(source, independent_low_reuse)
     lines = source.splitlines()
     mma = next(index for index, phase in sites.items() if phase == "PV") - 1
     slot = operands(lines[mma])[2]
@@ -108,7 +108,8 @@ def instrument_split_low_ready(source, start, count):
         if lines[index].strip() and not lines[index].startswith(indent)
     )
     complete = operands(lines[copy + 1])
-    reverse = ["PIPE_M", "PIPE_MTE1", complete[2]]
+    reuse_event = "static_cast<event_t>(7)" if independent_low_reuse else complete[2]
+    reverse = ["PIPE_M", "PIPE_MTE1", reuse_event]
     previous_high = next(index for index, phase in sites.items() if phase == "PV_high")
     waits = {
         index: operands(lines[index])
@@ -275,12 +276,12 @@ def logical_loop_window(lines, line, start, count):
     return f"({origin + start} <= {var} && {var} < {origin + start + count})"
 
 
-def instrument(source, window_start, window_tiles, occurrence_window=False, split_pv_head=False):
+def instrument(source, window_start, window_tiles, occurrence_window=False, split_pv_head=False, independent_low_reuse=False):
     lines = source.splitlines()
     mma, sites, waits = inspect_source(lines, set(), set())
     if split_pv_head:
         from compare_mha_split_pv_head import audit_source
-        sites = audit_source(source)
+        sites = audit_source(source, independent_low_reuse)
     elif len(mma) != 2 or set(sites.values()) != {"QK", "PV"}:
         raise ValueError("Expected exactly one identifiable QK and PV asc_mmad site")
     before, after = defaultdict(list), defaultdict(list)
@@ -353,7 +354,7 @@ def instrument(source, window_start, window_tiles, occurrence_window=False, spli
     return "\n".join(injected) + "\n"
 
 
-def worker(raw, buffers, window_start, window_tiles, pv_ready=False, long_forward=False, split_pv_head=False):
+def worker(raw, buffers, window_start, window_tiles, pv_ready=False, long_forward=False, split_pv_head=False, independent_low_reuse=False):
     import tilelang
     from tilelang.ascend.callback import register_ascend_postproc
     from test_mha_fp16 import compile_mha, make_inputs, torch
@@ -365,12 +366,18 @@ def worker(raw, buffers, window_start, window_tiles, pv_ready=False, long_forwar
         if SYMBOL not in source:
             return source
         try:
+            if independent_low_reuse:
+                from compare_mha_split_pv_head import separate_low_reuse
+                source = separate_low_reuse(source)
             if pv_ready and split_pv_head:
-                marked = instrument_split_low_ready(source, window_start, window_tiles)
+                marked = instrument_split_low_ready(source, window_start, window_tiles, independent_low_reuse)
             elif pv_ready:
                 marked = instrument_pv_ready(source, (window_start, window_tiles) if long_forward else None)
             else:
-                marked = instrument(source, window_start, window_tiles, occurrence_window=long_forward, split_pv_head=split_pv_head)
+                marked = instrument(
+                    source, window_start, window_tiles, occurrence_window=long_forward,
+                    split_pv_head=split_pv_head, independent_low_reuse=independent_low_reuse,
+                )
         except ValueError:
             (raw / "unparsed_kernel.asc").write_text(source, encoding="utf-8")
             raise
@@ -477,7 +484,7 @@ def summarize(trace, window_tiles, pv_ready=False, marked_tags=None, long_forwar
     }
 
 
-def capture(msprof, raw, buffers, window_start, window_tiles, pv_ready=False, long_forward=False, split_pv_head=False):
+def capture(msprof, raw, buffers, window_start, window_tiles, pv_ready=False, long_forward=False, split_pv_head=False, independent_low_reuse=False):
     raw.mkdir(mode=0o700, parents=True)
     command = [
         msprof, "op", "--aic-metrics=Default,PipeTimeline", f"--kernel-name={SYMBOL}",
@@ -491,6 +498,8 @@ def capture(msprof, raw, buffers, window_start, window_tiles, pv_ready=False, lo
         command.append("--long-forward")
     if split_pv_head:
         command.append("--split-pv-head")
+    if independent_low_reuse:
+        command.append("--independent-low-reuse")
     with (raw / "msprof.log").open("wb") as log:
         run = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, check=False)
     if (raw / "unparsed_kernel.asc").is_file():
@@ -524,7 +533,10 @@ def main():
     parser.add_argument("--pv-ready", action="store_true", help="capture P2 PV operand waits on MTE1")
     parser.add_argument("--long-forward", action="store_true", help="capture a bounded QK/PV window on 64K forward")
     parser.add_argument("--split-pv-head", action="store_true", help="profile the split PV candidate")
+    parser.add_argument("--independent-low-reuse", action="store_true", help="separate the low V and P reuse events")
     args = parser.parse_args()
+    if args.independent_low_reuse and not args.split_pv_head:
+        parser.error("--independent-low-reuse requires --split-pv-head")
     if args.split_pv_head and not args.long_forward:
         parser.error("--split-pv-head requires --long-forward")
     if args.window_start < 0 or args.window_tiles < 1 or args.window_start + args.window_tiles > KV_TILES:
@@ -534,7 +546,10 @@ def main():
     if args.worker:
         if args.buffers is None:
             parser.error("worker requires --buffers")
-        worker(args.worker, args.buffers, args.window_start, args.window_tiles, args.pv_ready, args.long_forward, args.split_pv_head)
+        worker(
+            args.worker, args.buffers, args.window_start, args.window_tiles, args.pv_ready,
+            args.long_forward, args.split_pv_head, args.independent_low_reuse,
+        )
         return 0
 
     msprof = shutil.which("msprof")
@@ -543,7 +558,11 @@ def main():
     output = args.output.resolve()
     output.mkdir(mode=0o700, parents=True, exist_ok=False)
     if args.long_forward:
-        result = capture(msprof, output / "raw" / "forward", 2, args.window_start, args.window_tiles, pv_ready=args.pv_ready, long_forward=True, split_pv_head=args.split_pv_head)
+        result = capture(
+            msprof, output / "raw" / "forward", 2, args.window_start, args.window_tiles,
+            pv_ready=args.pv_ready, long_forward=True, split_pv_head=args.split_pv_head,
+            independent_low_reuse=args.independent_low_reuse,
+        )
         summary = {
             "case": "dynamic_65536_65536_fp16",
             "measurement": "forward_pv_mte1_occurrence_window" if args.pv_ready else "forward_cube_occurrence_window",
@@ -551,6 +570,8 @@ def main():
             "occurrence_count": args.window_tiles,
             **result,
         }
+        if args.independent_low_reuse:
+            summary["independent_low_reuse"] = True
         if args.pv_ready and "phases" in result:
             summary["pv_cube_signal_producer"] = "V_low" if args.split_pv_head else "V"
         (output / "summary.json").write_text(json.dumps(summary, indent=2, allow_nan=False) + "\n", encoding="utf-8")
