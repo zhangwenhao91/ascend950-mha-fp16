@@ -504,6 +504,12 @@ def capture(msprof, raw, buffers, window_start, window_tiles, pv_ready=False, lo
         run = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, check=False)
     if (raw / "unparsed_kernel.asc").is_file():
         return {"status": "unsupported_generated_schedule"}
+    log_text = (raw / "msprof.log").read_text(encoding="utf-8", errors="replace").lower()
+    if "rtstreamsynchronize execution failed" in log_text and "aicore exception" in log_text:
+        return {"status": "device_execution_failed", "reason": "aicore_exception"}
+    child_failure = re.search(r"child process exited with return value ([1-9]\d*)", log_text)
+    if child_failure:
+        return {"status": "msprof_or_worker_failed", "exit_code": int(child_failure[1])}
     if run.returncode:
         return {"status": "msprof_or_worker_failed", "exit_code": run.returncode}
     traces = list(raw.rglob("trace.json")) + list(raw.rglob("trace.json.gz"))
