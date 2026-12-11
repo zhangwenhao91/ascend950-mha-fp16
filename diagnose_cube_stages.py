@@ -708,6 +708,7 @@ def summarize_p_producer(trace, count):
         return re.sub(r"[^A-Z0-9]+", "", label)
 
     totals = defaultdict(list)
+    process_totals = defaultdict(list)
     matched = 0
     ambiguous = 0
     for pid, regions in by_process.items():
@@ -721,6 +722,28 @@ def summarize_p_producer(trace, count):
                 math.fsum(end - start for start, end in intervals)
                 for intervals in tracks.values() if len(intervals) == count
             )
+
+        # A complete process-wide sum is invariant to swapping the two lanes.
+        # Require at least one chronological bijection before reporting it.
+        if len(softmax_tracks) == len(transfer_tracks) == 2 and all(
+            len(intervals) == count for tracks in (softmax_tracks, transfer_tracks) for intervals in tracks.values()
+        ):
+            vector_lanes = [sorted(intervals) for intervals in softmax_tracks.values()]
+            mte3_lanes = [sorted(intervals) for intervals in transfer_tracks.values()]
+            for ordered_mte3 in (mte3_lanes, list(reversed(mte3_lanes))):
+                pairs = [
+                    (softmax_end, copy_start, ready)
+                    for vector_lane, mte3_lane in zip(vector_lanes, ordered_mte3)
+                    for (_, softmax_end), (copy_start, ready) in zip(vector_lane, mte3_lane)
+                ]
+                if all(softmax_end <= copy_start for softmax_end, copy_start, _ in pairs):
+                    process_totals["softmax_done_to_ub_to_l1_start"].append(
+                        math.fsum(copy_start - softmax_end for softmax_end, copy_start, _ in pairs) / 2
+                    )
+                    process_totals["softmax_done_to_ready"].append(
+                        math.fsum(ready - softmax_end for softmax_end, _, ready in pairs) / 2
+                    )
+                    break
 
         for tid, softmax_intervals in softmax_tracks.items():
             if len(softmax_intervals) != count:
@@ -748,7 +771,7 @@ def summarize_p_producer(trace, count):
                 math.fsum(end - softmax_end for (_, softmax_end), (_, end) in zip(softmax, transfer))
             )
     return {
-        "status": "ok" if matched else "no_complete_p_producer_pairs",
+        "status": "ok" if matched or process_totals else "no_complete_p_producer_pairs",
         "processes_with_regions": len(by_process),
         "complete_producer_pairs": matched,
         "unmatched_complete_softmax_tracks": ambiguous,
@@ -773,6 +796,14 @@ def summarize_p_producer(trace, count):
                 "max_total_us": round(max(values), 6),
             }
             for name, values in totals.items() if values
+        },
+        "process_averaged_handoff": {
+            name: {
+                "samples": len(values),
+                "median_total_us_per_subblock": round(median(values), 6),
+                "max_total_us_per_subblock": round(max(values), 6),
+            }
+            for name, values in process_totals.items()
         },
     }
 
