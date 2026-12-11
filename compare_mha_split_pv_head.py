@@ -33,8 +33,10 @@ def audit_source(source):
         raise ValueError("Expected one K slot and two disjoint V half slots")
     if not copies[high] < mmads[high] < copies[low] < mmads[low]:
         raise ValueError("Expected the high-half copy before the current tick's low-half work")
-    for slot, event, stage in ((high, 0, 6), (low, 1, 5)):
+    stages = {}
+    for slot, event in ((high, 0), (low, 1)):
         copy, mma = copies[slot], mmads[slot]
+        stage_bounds = []
         for site in (copy, mma):
             indent = len(lines[site - 1]) - len(lines[site - 1].lstrip())
             guard = next(
@@ -42,8 +44,13 @@ def audit_source(source):
                  if line.strip() and len(line) - len(line.lstrip()) < indent),
                 "",
             )
-            if not guard.startswith("if ") or not guard.endswith(f"&& ({stage} <= kv)) {{"):
-                raise ValueError("Unrecognized PV half pipeline stage")
+            bound = re.search(r"\(\s*(\d+)\s*<=\s*kv\s*\)|\(\s*kv\s*>=\s*(\d+)\s*\)", guard)
+            if not guard.startswith("if ") or not bound:
+                raise ValueError(f"Missing PV half pipeline lower bound for L0B slot {slot}")
+            stage_bounds.append(int(bound[1] or bound[2]))
+        if stage_bounds[0] != stage_bounds[1]:
+            raise ValueError(f"PV half copy and MMAD use different stages for L0B slot {slot}")
+        stages[slot] = stage_bounds[0]
         expected_width = operands(lines[mma - 1])[5]
         if expected_width != "64":
             raise ValueError("Expected a 64-column PV MMAD for each half")
@@ -59,6 +66,8 @@ def audit_source(source):
             raise ValueError("Missing Cube release signal for the V half-slot")
         if not any(line.strip() == f"asc_sync_wait({reverse});" for line in before_copy):
             raise ValueError("Missing MTE1 reuse wait for the V half-slot")
+    if stages[high] != stages[low] + 1:
+        raise ValueError(f"PV half stages are not consecutive: low={stages[low]} high={stages[high]}")
     return {mmads[0]: "QK", mmads[low]: "PV", mmads[high]: "PV_high"}
 
 
