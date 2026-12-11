@@ -15,12 +15,12 @@ def main():
         parser.error("--pairs must be an even number of at least 2")
 
     from test_mha_fp16 import (
-        DYNAMIC_SHAPES, STATIC_SHAPES, check_output, compile_baseline, compile_mha,
+        DYNAMIC_SHAPES, STATIC_SHAPES, check_output, compile_baseline,
         make_inputs, reference_output, torch,
     )
     cases = []
     for dynamic, shapes in ((False, STATIC_SHAPES), (True, DYNAMIC_SHAPES)):
-        baseline = compile_baseline(dynamic) if dynamic else compile_mha(False, p_buffer_versions=2)
+        baseline = compile_baseline(True) if dynamic else compile_default_mha(False, direct_full_q=False)[0]
         default, dispatch = compile_default_mha(dynamic)
         torch.manual_seed(42)
         for q_len, kv_len in shapes:
@@ -29,6 +29,8 @@ def main():
             inputs = make_inputs(q_len, kv_len)
             cores, partition = dispatch(*inputs[:2])
             route = "pr42_contiguous" if partition else "whole_q"
+            if not dynamic and partition and cores == 28:
+                route = "pr42_direct_full_q"
             print(f"DISPATCH {label} cube_cores={cores} route={route}", flush=True)
             expected = reference_output(*inputs)
             for variant, kernel in (("baseline", baseline), ("default", default)):
