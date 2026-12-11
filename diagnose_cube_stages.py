@@ -204,18 +204,48 @@ def instrument_p_handoff(source, start, count):
 def instrument_p_producer(source, start, count):
     from compare_mha_split_pv_head import audit_source
 
-    audit_source(source, independent_low_reuse=True)
+    sites = audit_source(source, independent_low_reuse=True)
     lines = source.splitlines()
     aiv = next(index for index, line in enumerate(lines) if line.strip().startswith("if ASC_IS_AIV"))
-    copies = [
-        i for i in range(aiv + 1, len(lines) - 1)
-        if lines[i].strip().startswith("asc_copy_ub2l1(")
-        and lines[i + 1].strip().startswith("asc_sync_intra_arrive(PIPE_MTE3,")
+    pv = next(index for index, phase in sites.items() if phase == "PV") - 1
+    high = next(index for index, phase in sites.items() if phase == "PV_high") - 1
+    p_slot = operands(lines[pv])[1]
+    p_copies = [
+        i for i in range(high + 1, pv)
+        if lines[i].strip().startswith("asc_copy_l12l0a(") and operands(lines[i])[0] == p_slot
     ]
-    if len(copies) != 1:
-        raise ValueError("Expected a single P UB-to-L1 ready producer")
-    copy = copies[0]
-    ready_flag = event_slots(operands(lines[copy + 1])[1])
+    if len(p_copies) != 1:
+        raise ValueError("Could not identify P's L1-to-L0A consumer")
+    p_copy = p_copies[0]
+    consumer_flags = set()
+    for line in reversed(lines[high + 1:p_copy]):
+        if not line.strip().startswith("asc_sync_intra_wait(PIPE_MTE1,"):
+            break
+        slots = event_slots(operands(line)[1])
+        if slots:
+            consumer_flags.add(slots)
+    scalar = re.compile(r"int(?:32|64)_t r(?:mod|div)_\d+ = [^;{}]+;")
+    producers = set()
+    for signal in range(aiv + 1, len(lines)):
+        statement = lines[signal].strip()
+        if not statement.startswith("asc_sync_intra_arrive(PIPE_MTE3,"):
+            continue
+        slots = event_slots(operands(statement)[1])
+        if not slots or {slots, frozenset(flag + 16 for flag in slots)} != consumer_flags:
+            continue
+        indent = re.match(r"\s*", lines[signal]).group()
+        for i in range(signal - 1, aiv, -1):
+            if not lines[i].startswith(indent):
+                break
+            preceding = lines[i].strip()
+            if preceding.startswith("asc_copy_ub2l1("):
+                producers.add((i, signal))
+                break
+            if not (scalar.fullmatch(preceding) or preceding.startswith(("asc_sync_notify(", "asc_sync_intra_arrive("))):
+                break
+    if len(producers) != 1:
+        raise ValueError(f"Expected one P UB-to-L1 copy/ready pair matched by consumer flags, found {len(producers)}")
+    copy, ready_signal = producers.pop()
     qk_ready_flags = {
         event_slots(operands(line)[1])
         for line in lines[:aiv]
@@ -239,7 +269,7 @@ def instrument_p_producer(source, start, count):
                 statement.startswith("asc_sync_notify(PIPE_V, PIPE_MTE3,") for statement in following
             ):
                 softmax_sites.append(index)
-    if ready_flag is None or len(softmax_sites) != 1:
+    if len(softmax_sites) != 1:
         raise ValueError("Could not identify the softmax consumer of the QK result")
     softmax = softmax_sites[0]
 
@@ -266,7 +296,7 @@ def instrument_p_producer(source, start, count):
     after[aiv].extend(("    int mha_softmax_visit = 0;", "    int mha_p_store_visit = 0;"))
     for first, last, pipe, tag, counter in (
         (softmax, softmax, "PIPE_V", P_SOFTMAX_TAG, "mha_softmax_visit"),
-        (copy, copy + 1, "PIPE_MTE3", P_TRANSFER_TAG, "mha_p_store_visit"),
+        (copy, ready_signal, "PIPE_MTE3", P_TRANSFER_TAG, "mha_p_store_visit"),
     ):
         indent = re.match(r"\s*", lines[first]).group()
         condition = f"({start} <= {counter} && {counter} < {start + count})"
