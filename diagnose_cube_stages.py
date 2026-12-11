@@ -225,7 +225,19 @@ def instrument_p_producer(source, start, count):
         if slots:
             consumer_flags.add(slots)
     scalar = re.compile(r"int(?:32|64)_t r(?:mod|div)_\d+ = [^;{}]+;")
-    producers = set()
+    def p_ring_address(operand):
+        if "buf_dyn_l1" not in operand:
+            return None
+        offset = operand.split("buf_dyn_l1", 1)[1]
+        # UB-to-L1 writes one vector subblock within the same P ring slot.
+        offset = re.sub(r"\+\(sid\*\d+\)|\+\(\d+\*sid\)", "", offset)
+        return offset.replace("(", "").replace(")", "")
+
+    p_address = p_ring_address(operands(lines[p_copy])[1])
+    if p_address is None:
+        raise ValueError("Could not resolve the P consumer's L1 ring address")
+    producers = {}
+    matching_flags = 0
     for signal in range(aiv + 1, len(lines)):
         statement = lines[signal].strip()
         if not statement.startswith("asc_sync_intra_arrive(PIPE_MTE3,"):
@@ -233,19 +245,25 @@ def instrument_p_producer(source, start, count):
         slots = event_slots(operands(statement)[1])
         if not slots or {slots, frozenset(flag + 16 for flag in slots)} != consumer_flags:
             continue
+        matching_flags += 1
         indent = re.match(r"\s*", lines[signal]).group()
         for i in range(signal - 1, aiv, -1):
             if not lines[i].startswith(indent):
                 break
             preceding = lines[i].strip()
             if preceding.startswith("asc_copy_ub2l1("):
-                producers.add((i, signal))
+                if p_ring_address(operands(preceding)[0]) == p_address:
+                    # Time the first notification that makes this copy visible.
+                    producers.setdefault(i, signal)
                 break
             if not (scalar.fullmatch(preceding) or preceding.startswith(("asc_sync_notify(", "asc_sync_intra_arrive("))):
                 break
     if len(producers) != 1:
-        raise ValueError(f"Expected one P UB-to-L1 copy/ready pair matched by consumer flags, found {len(producers)}")
-    copy, ready_signal = producers.pop()
+        raise ValueError(
+            f"Expected one P UB-to-L1 copy matched by flags and L1 ring address, "
+            f"found {len(producers)} copies from {matching_flags} matching notifications"
+        )
+    copy, ready_signal = next(iter(producers.items()))
     qk_ready_flags = {
         event_slots(operands(line)[1])
         for line in lines[:aiv]
