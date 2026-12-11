@@ -40,6 +40,11 @@ SPLIT_PV_REGIONS = {
 }
 READY_REGIONS = {31: ("P", "readiness_wait"), 32: ("V", "readiness_wait")}
 LONG_READY_REGIONS = {**READY_REGIONS, 33: ("P", "l1_to_l0"), 34: ("V", "l1_to_l0")}
+SPLIT_LOW_READY_REGIONS = {
+    35: ("V_low", "l0b_reuse_wait"),
+    36: ("V_low", "upstream_readiness_wait"),
+    37: ("V_low", "l1_to_l0b"),
+}
 MTE1_TRACK = re.compile(r"(?<![A-Z0-9])MTE1(?![A-Z0-9])")
 
 
@@ -84,6 +89,57 @@ def probability_ready_slots(lines):
                     if flags:
                         slots.add(flags)
     return slots
+
+
+def instrument_split_low_ready(source, start, count):
+    from compare_mha_split_pv_head import audit_source
+
+    sites = audit_source(source)
+    lines = source.splitlines()
+    mma = next(index for index, phase in sites.items() if phase == "PV") - 1
+    slot = operands(lines[mma])[2]
+    copy = next(
+        index for index, line in enumerate(lines[:mma])
+        if line.strip().startswith("asc_copy_l12l0b(") and operands(line)[0] == slot
+    )
+    indent = lines[copy][:len(lines[copy]) - len(lines[copy].lstrip())]
+    guard = next(
+        index for index in range(copy - 1, -1, -1)
+        if lines[index].strip() and not lines[index].startswith(indent)
+    )
+    complete = operands(lines[copy + 1])
+    reverse = ["PIPE_M", "PIPE_MTE1", complete[2]]
+    previous_high = next(index for index, phase in sites.items() if phase == "PV_high")
+    waits = {
+        index: operands(lines[index])
+        for index in range(previous_high, copy)
+        if lines[index].strip().startswith("asc_sync_wait(")
+    }
+    reuse = [index for index, args in waits.items() if args == reverse]
+    ready = [
+        index for index, args in waits.items()
+        if index > guard and args[:2] == ["PIPE_MTE2", "PIPE_MTE1"]
+    ]
+    if len(reuse) != 1 or len(ready) != 1 or not reuse[0] < ready[0] < copy:
+        raise ValueError("Could not verify low V reuse and upstream waits before the copy")
+
+    aic = next(index for index, line in enumerate(lines) if line.strip().startswith("if ASC_IS_AIC"))
+    before, after = defaultdict(list), defaultdict(list)
+    after[aic].extend(("    int mha_v_low_reuse = 0;", "    int mha_v_low_copy = 0;"))
+    for index, tag in zip((reuse[0], ready[0], copy), SPLIT_LOW_READY_REGIONS):
+        prefix = lines[index][:len(lines[index]) - len(lines[index].lstrip())]
+        counter = "mha_v_low_reuse" if index == reuse[0] else "mha_v_low_copy"
+        condition = f"({start} <= {counter} && {counter} < {start + count})"
+        before[index].append(f"{prefix}if {condition} {{ bisheng::cce::mark_stamp<PIPE_MTE1>({tag | 0x400}); }}")
+        after[index].append(f"{prefix}if {condition} {{ bisheng::cce::mark_stamp<PIPE_MTE1>({tag | 0xC00}); }}")
+    after[reuse[0]].append(" " * (len(lines[reuse[0]]) - len(lines[reuse[0]].lstrip())) + "++mha_v_low_reuse;")
+    after[copy + 1].append(f"{indent}++mha_v_low_copy;")
+    result = []
+    for index, line in enumerate(lines):
+        result.extend(before[index])
+        result.append(line)
+        result.extend(after[index])
+    return "\n".join(result) + "\n"
 
 
 def instrument_pv_ready(source, occurrence_window=None):
@@ -309,9 +365,12 @@ def worker(raw, buffers, window_start, window_tiles, pv_ready=False, long_forwar
         if SYMBOL not in source:
             return source
         try:
-            marked = instrument_pv_ready(source, (window_start, window_tiles) if long_forward else None) if pv_ready else instrument(
-                source, window_start, window_tiles, occurrence_window=long_forward, split_pv_head=split_pv_head,
-            )
+            if pv_ready and split_pv_head:
+                marked = instrument_split_low_ready(source, window_start, window_tiles)
+            elif pv_ready:
+                marked = instrument_pv_ready(source, (window_start, window_tiles) if long_forward else None)
+            else:
+                marked = instrument(source, window_start, window_tiles, occurrence_window=long_forward, split_pv_head=split_pv_head)
         except ValueError:
             (raw / "unparsed_kernel.asc").write_text(source, encoding="utf-8")
             raise
@@ -355,7 +414,9 @@ def worker(raw, buffers, window_start, window_tiles, pv_ready=False, long_forwar
 
 
 def summarize(trace, window_tiles, pv_ready=False, marked_tags=None, long_forward=False, split_pv_head=False):
-    if pv_ready:
+    if pv_ready and split_pv_head:
+        regions = SPLIT_LOW_READY_REGIONS
+    elif pv_ready:
         regions = LONG_READY_REGIONS if long_forward else READY_REGIONS
     else:
         regions = SPLIT_PV_REGIONS if split_pv_head else LONG_FORWARD_REGIONS if long_forward else REGIONS
@@ -464,11 +525,11 @@ def main():
     parser.add_argument("--long-forward", action="store_true", help="capture a bounded QK/PV window on 64K forward")
     parser.add_argument("--split-pv-head", action="store_true", help="profile the split PV candidate")
     args = parser.parse_args()
-    if args.split_pv_head and (not args.long_forward or args.pv_ready):
-        parser.error("--split-pv-head requires --long-forward Cube profiling")
+    if args.split_pv_head and not args.long_forward:
+        parser.error("--split-pv-head requires --long-forward")
     if args.window_start < 0 or args.window_tiles < 1 or args.window_start + args.window_tiles > KV_TILES:
         parser.error("the diagnostic window must be within logical KV tiles 0 through 31")
-    if args.pv_ready and (args.window_start, args.window_tiles) != (12, 8):
+    if args.pv_ready and not args.split_pv_head and (args.window_start, args.window_tiles) != (12, 8):
         parser.error("--pv-ready requires logical tiles 12–19")
     if args.worker:
         if args.buffers is None:
@@ -491,7 +552,7 @@ def main():
             **result,
         }
         if args.pv_ready and "phases" in result:
-            summary["pv_cube_signal_producer"] = "V"
+            summary["pv_cube_signal_producer"] = "V_low" if args.split_pv_head else "V"
         (output / "summary.json").write_text(json.dumps(summary, indent=2, allow_nan=False) + "\n", encoding="utf-8")
         print(result["status"])
         return int(result["status"] != "ok")
