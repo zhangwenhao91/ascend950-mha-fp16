@@ -46,6 +46,11 @@ SPLIT_LOW_READY_REGIONS = {
     36: ("V_low", "upstream_readiness_wait"),
     37: ("V_low", "l1_to_l0b"),
 }
+P_HANDOFF_REGIONS = {
+    38: ("P", "l0a_reuse_wait"),
+    39: ("P", "ub_to_l1_ready_wait"),
+    40: ("P", "l1_to_l0a"),
+}
 MTE1_TRACK = re.compile(r"(?<![A-Z0-9])MTE1(?![A-Z0-9])")
 
 
@@ -136,6 +141,55 @@ def instrument_split_low_ready(source, start, count, independent_low_reuse=False
         after[index].append(f"{prefix}if {condition} {{ bisheng::cce::mark_stamp<PIPE_MTE1>({tag | 0xC00}); }}")
     after[reuse[0]].append(" " * (len(lines[reuse[0]]) - len(lines[reuse[0]].lstrip())) + "++mha_v_low_reuse;")
     after[copy + 1].append(f"{indent}++mha_v_low_copy;")
+    result = []
+    for index, line in enumerate(lines):
+        result.extend(before[index])
+        result.append(line)
+        result.extend(after[index])
+    return "\n".join(result) + "\n"
+
+
+def instrument_p_handoff(source, start, count):
+    from compare_mha_split_pv_head import audit_source
+
+    lines = source.splitlines()
+    sites = audit_source(source, independent_low_reuse=True)
+    pv = next(index for index, phase in sites.items() if phase == "PV") - 1
+    high = next(index for index, phase in sites.items() if phase == "PV_high") - 1
+    p_slot = operands(lines[pv])[1]
+    copies = [
+        index for index in range(high + 1, pv)
+        if lines[index].strip().startswith("asc_copy_l12l0a(") and operands(lines[index])[0] == p_slot
+    ]
+    if len(copies) != 1:
+        raise ValueError("Expected one P copy feeding low PV")
+    copy = copies[0]
+    producer_slots = probability_ready_slots(lines)
+    first_ready = copy
+    ready_slots = set()
+    while first_ready > high + 1 and lines[first_ready - 1].strip().startswith("asc_sync_intra_wait("):
+        pipe, flags = operands(lines[first_ready - 1])
+        slots = event_slots(flags)
+        if pipe != "PIPE_MTE1" or slots is None:
+            raise ValueError("Could not resolve a P readiness flag")
+        ready_slots.add(slots)
+        first_ready -= 1
+    # The two vector subblocks signal the same base flag in separate banks.
+    if not any({base, frozenset(flag + 16 for flag in base)} == ready_slots for base in producer_slots):
+        raise ValueError("P waits do not match the UB-to-L1 producer and its second flag bank")
+    reuse = first_ready - 1
+    if copy - first_ready != 2 or lines[reuse].strip() != "asc_sync_wait(PIPE_M, PIPE_MTE1, static_cast<event_t>(1));":
+        raise ValueError("Expected P L0A reuse wait followed by two P readiness waits")
+
+    aic = next(index for index, line in enumerate(lines) if line.strip().startswith("if ASC_IS_AIC"))
+    indent = lines[copy][:len(lines[copy]) - len(lines[copy].lstrip())]
+    condition = f"({start} <= mha_p_handoff && mha_p_handoff < {start + count})"
+    before, after = defaultdict(list), defaultdict(list)
+    after[aic].append("    int mha_p_handoff = 0;")
+    for tag, (first, last) in zip(P_HANDOFF_REGIONS, ((reuse, reuse), (first_ready, copy - 1), (copy, copy))):
+        before[first].append(f"{indent}if {condition} {{ bisheng::cce::mark_stamp<PIPE_MTE1>({tag | 0x400}); }}")
+        after[last].append(f"{indent}if {condition} {{ bisheng::cce::mark_stamp<PIPE_MTE1>({tag | 0xC00}); }}")
+    after[copy + 1].append(f"{indent}++mha_p_handoff;")
     result = []
     for index, line in enumerate(lines):
         result.extend(before[index])
@@ -363,7 +417,7 @@ def instrument(source, window_start, window_tiles, occurrence_window=False, spli
     return "\n".join(injected) + "\n"
 
 
-def worker(raw, buffers, window_start, window_tiles, pv_ready=False, long_forward=False, split_pv_head=False, independent_low_reuse=False):
+def worker(raw, buffers, window_start, window_tiles, pv_ready=False, long_forward=False, split_pv_head=False, independent_low_reuse=False, p_handoff=False):
     import tilelang
     from tilelang.ascend.callback import register_ascend_postproc
     from test_mha_fp16 import compile_mha, make_inputs, torch
@@ -378,7 +432,9 @@ def worker(raw, buffers, window_start, window_tiles, pv_ready=False, long_forwar
             if independent_low_reuse:
                 from compare_mha_split_pv_head import separate_low_reuse
                 source = separate_low_reuse(source)
-            if pv_ready and split_pv_head:
+            if p_handoff:
+                marked = instrument_p_handoff(source, window_start, window_tiles)
+            elif pv_ready and split_pv_head:
                 marked = instrument_split_low_ready(source, window_start, window_tiles, independent_low_reuse)
             elif pv_ready:
                 marked = instrument_pv_ready(source, (window_start, window_tiles) if long_forward else None)
@@ -429,8 +485,10 @@ def worker(raw, buffers, window_start, window_tiles, pv_ready=False, long_forwar
     torch.npu.synchronize()
 
 
-def summarize(trace, window_tiles, pv_ready=False, marked_tags=None, long_forward=False, split_pv_head=False, independent_low_reuse=False):
-    if pv_ready and split_pv_head:
+def summarize(trace, window_tiles, pv_ready=False, marked_tags=None, long_forward=False, split_pv_head=False, independent_low_reuse=False, p_handoff=False):
+    if p_handoff:
+        regions = P_HANDOFF_REGIONS
+    elif pv_ready and split_pv_head:
         regions = SPLIT_LOW_READY_REGIONS
     elif pv_ready:
         regions = LONG_READY_REGIONS if long_forward else READY_REGIONS
@@ -495,7 +553,7 @@ def summarize(trace, window_tiles, pv_ready=False, marked_tags=None, long_forwar
     }
 
 
-def capture(msprof, raw, buffers, window_start, window_tiles, pv_ready=False, long_forward=False, split_pv_head=False, independent_low_reuse=False):
+def capture(msprof, raw, buffers, window_start, window_tiles, pv_ready=False, long_forward=False, split_pv_head=False, independent_low_reuse=False, p_handoff=False):
     raw.mkdir(mode=0o700, parents=True)
     command = [
         msprof, "op", "--aic-metrics=Default,PipeTimeline", f"--kernel-name={SYMBOL}",
@@ -511,6 +569,8 @@ def capture(msprof, raw, buffers, window_start, window_tiles, pv_ready=False, lo
         command.append("--split-pv-head")
     if independent_low_reuse:
         command.append("--independent-low-reuse")
+    if p_handoff:
+        command.append("--p-handoff")
     with (raw / "msprof.log").open("wb") as log:
         run = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, check=False)
     if (raw / "unparsed_kernel.asc").is_file():
@@ -535,7 +595,7 @@ def capture(msprof, raw, buffers, window_start, window_tiles, pv_ready=False, lo
             required = {12, 22, 25} if split_pv_head else {12, 22}
             if not required <= marked_tags:
                 return {"status": "missing_mmad_markers"}
-        return summarize(traces[0], window_tiles, pv_ready, marked_tags, long_forward, split_pv_head, independent_low_reuse)
+        return summarize(traces[0], window_tiles, pv_ready, marked_tags, long_forward, split_pv_head, independent_low_reuse, p_handoff)
     except (OSError, TypeError, KeyError, ValueError):
         return {"status": "invalid_trace"}
 
@@ -551,7 +611,10 @@ def main():
     parser.add_argument("--long-forward", action="store_true", help="capture a bounded QK/PV window on 64K forward")
     parser.add_argument("--split-pv-head", action="store_true", help="profile the split PV candidate")
     parser.add_argument("--independent-low-reuse", action="store_true", help="separate the low V and P reuse events")
+    parser.add_argument("--p-handoff", action="store_true", help="measure P reuse, readiness, and copy on MTE1")
     args = parser.parse_args()
+    if args.p_handoff and not (args.pv_ready and args.independent_low_reuse):
+        parser.error("--p-handoff requires --pv-ready and --independent-low-reuse")
     if args.independent_low_reuse and not args.split_pv_head:
         parser.error("--independent-low-reuse requires --split-pv-head")
     if args.split_pv_head and not args.long_forward:
@@ -565,7 +628,7 @@ def main():
             parser.error("worker requires --buffers")
         worker(
             args.worker, args.buffers, args.window_start, args.window_tiles, args.pv_ready,
-            args.long_forward, args.split_pv_head, args.independent_low_reuse,
+            args.long_forward, args.split_pv_head, args.independent_low_reuse, args.p_handoff,
         )
         return 0
 
@@ -579,6 +642,7 @@ def main():
             msprof, output / "raw" / "forward", 2, args.window_start, args.window_tiles,
             pv_ready=args.pv_ready, long_forward=True, split_pv_head=args.split_pv_head,
             independent_low_reuse=args.independent_low_reuse,
+            p_handoff=args.p_handoff,
         )
         summary = {
             "case": "dynamic_65536_65536_fp16",
@@ -589,7 +653,10 @@ def main():
         }
         if args.independent_low_reuse:
             summary["independent_low_reuse"] = True
-        if args.pv_ready and "phases" in result:
+        if args.p_handoff:
+            summary["measurement"] = "forward_p_mte1_handoff_occurrence_window"
+            summary["pv_cube_signal_producer"] = "P"
+        elif args.pv_ready and "phases" in result:
             summary["pv_cube_signal_producer"] = "V_low" if args.split_pv_head else "V"
         (output / "summary.json").write_text(json.dumps(summary, indent=2, allow_nan=False) + "\n", encoding="utf-8")
         print(result["status"])
