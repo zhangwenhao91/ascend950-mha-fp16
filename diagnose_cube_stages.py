@@ -33,6 +33,7 @@ LONG_FORWARD_REGIONS = {
     24: ("PV", "mte1_to_cube_wait"),
 }
 READY_REGIONS = {31: ("P", "readiness_wait"), 32: ("V", "readiness_wait")}
+LONG_READY_REGIONS = {**READY_REGIONS, 33: ("P", "l1_to_l0"), 34: ("V", "l1_to_l0")}
 MTE1_TRACK = re.compile(r"(?<![A-Z0-9])MTE1(?![A-Z0-9])")
 
 
@@ -79,7 +80,7 @@ def probability_ready_slots(lines):
     return slots
 
 
-def instrument_pv_ready(source):
+def instrument_pv_ready(source, occurrence_window=None):
     lines = source.splitlines()
     _, sites, _ = inspect_source(lines, set(), set())
     pv = [line for line, phase in sites.items() if phase == "PV"]
@@ -87,7 +88,18 @@ def instrument_pv_ready(source):
         raise ValueError("Expected one identifiable PV MMAD")
     _, p_operand, v_operand, *_ = operands(lines[pv[0] - 1])
     p_ready_slots = probability_ready_slots(lines)
-    tagged = {}
+    tagged = defaultdict(list)
+    if occurrence_window:
+        aic = next(i for i, line in enumerate(lines, 1) if line.strip().startswith("if ASC_IS_AIC"))
+        tagged[aic + 1].extend(("    int mha_p_copy = 0;", "    int mha_v_copy = 0;"))
+        signals = [
+            operands(line) for line in lines[:pv[0] - 1]
+            if line.strip().startswith("asc_sync_wait(PIPE_MTE1, PIPE_M,")
+            and len(line) - len(line.lstrip()) == len(lines[pv[0] - 1]) - len(lines[pv[0] - 1].lstrip())
+        ]
+        if not signals:
+            raise ValueError("Could not locate the PV Cube operand wait")
+        pv_signal = signals[-1]
     for name, opcode, dst, tag in (
         ("P", "asc_copy_l12l0a(", p_operand, 31),
         ("V", "asc_copy_l12l0b(", v_operand, 32),
@@ -99,8 +111,18 @@ def instrument_pv_ready(source):
         if len(copies) != 1:
             raise ValueError(f"Expected one L1-to-L0 copy writing PV operand {name}")
         copy = copies[0]
-        first = copy
-        for i in range(copy - 1, 0, -1):
+        if occurrence_window and name == "V":
+            notify = lines[copy].strip()
+            if not notify.startswith("asc_sync_notify(") or operands(notify) != [
+                "PIPE_MTE1", "PIPE_M", pv_signal[2],
+            ]:
+                raise ValueError("PV Cube signal does not match the V copy notification")
+        wait_end = copy
+        if occurrence_window:
+            while re.fullmatch(r"int(?:32|64)_t r(?:mod|div)_\d+ = [^;{}]+;", lines[wait_end - 2].strip()):
+                wait_end -= 1
+        first = wait_end
+        for i in range(wait_end - 1, 0, -1):
             line = lines[i - 1].strip()
             if not line.startswith(("asc_sync_wait(", "asc_sync_intra_wait(")):
                 break
@@ -109,7 +131,7 @@ def instrument_pv_ready(source):
                 if event_slots(args[1]) not in p_ready_slots:
                     break
             elif name == "V" and line.startswith("asc_sync_wait(") and args[:2] == ["PIPE_MTE2", "PIPE_MTE1"]:
-                if not any(
+                if not occurrence_window and not any(
                     lines[j].strip().startswith("asc_sync_notify(")
                     and operands(lines[j]) == args
                     and lines[j - 1].strip().startswith("asc_copy_gm2l1_")
@@ -120,16 +142,25 @@ def instrument_pv_ready(source):
             else:
                 break
             first = i
-        if first == copy:
+        if first == wait_end:
             raise ValueError(f"Could not identify the MTE1 readiness wait for {name}")
-        condition = logical_loop_window(lines, copy, 12, 8)
-        for line, bits in ((first, 0x400), (copy, 0xC00)):
+        markers = [(first, tag, 0x400), (wait_end, tag, 0xC00)]
+        if occurrence_window:
+            start, count = occurrence_window
+            counter = f"mha_{name.lower()}_copy"
+            condition = f"({start} <= {counter} && {counter} < {start + count})"
+            markers.extend(((copy, tag + 2, 0x400), (copy + 1, tag + 2, 0xC00)))
+        else:
+            condition = logical_loop_window(lines, copy, 12, 8)
+        for line, region, bits in markers:
             indent = re.match(r"\s*", lines[line - 1]).group()
-            tagged[line] = f"{indent}if {condition} {{ bisheng::cce::mark_stamp<PIPE_MTE1>({tag | bits}); }}"
+            tagged[line].append(f"{indent}if {condition} {{ bisheng::cce::mark_stamp<PIPE_MTE1>({region | bits}); }}")
+        if occurrence_window:
+            tagged[copy + 1].append(f"{indent}++{counter};")
     result = []
     for index, line in enumerate(lines, 1):
         if index in tagged:
-            result.append(tagged[index])
+            result.extend(tagged[index])
         result.append(line)
     return "\n".join(result) + "\n"
 
@@ -264,7 +295,7 @@ def worker(raw, buffers, window_start, window_tiles, pv_ready=False, long_forwar
         if SYMBOL not in source:
             return source
         try:
-            marked = instrument_pv_ready(source) if pv_ready else instrument(
+            marked = instrument_pv_ready(source, (window_start, window_tiles) if long_forward else None) if pv_ready else instrument(
                 source, window_start, window_tiles, occurrence_window=long_forward,
             )
         except ValueError:
@@ -309,7 +340,10 @@ def worker(raw, buffers, window_start, window_tiles, pv_ready=False, long_forwar
 
 
 def summarize(trace, window_tiles, pv_ready=False, marked_tags=None, long_forward=False):
-    regions = READY_REGIONS if pv_ready else LONG_FORWARD_REGIONS if long_forward else REGIONS
+    if pv_ready:
+        regions = LONG_READY_REGIONS if long_forward else READY_REGIONS
+    else:
+        regions = LONG_FORWARD_REGIONS if long_forward else REGIONS
     if marked_tags is None:
         marked_tags = set(regions)
     track_pattern = MTE1_TRACK if pv_ready else CUBE_TRACK
@@ -390,7 +424,7 @@ def capture(msprof, raw, buffers, window_start, window_tiles, pv_ready=False, lo
         return {"status": "missing_or_ambiguous_trace"}
     try:
         marked_tags = None
-        if long_forward:
+        if long_forward and not pv_ready:
             source = (raw / "marked_kernel.asc").read_text(encoding="utf-8")
             marked_tags = {tag for tag in LONG_FORWARD_REGIONS if f"mark_stamp<PIPE_M>({tag | 0x400});" in source}
             if not {12, 22} <= marked_tags:
@@ -410,8 +444,6 @@ def main():
     parser.add_argument("--pv-ready", action="store_true", help="capture P2 PV operand waits on MTE1")
     parser.add_argument("--long-forward", action="store_true", help="capture a bounded QK/PV window on 64K forward")
     args = parser.parse_args()
-    if args.pv_ready and args.long_forward:
-        parser.error("--pv-ready and --long-forward are mutually exclusive")
     if args.window_start < 0 or args.window_tiles < 1 or args.window_start + args.window_tiles > KV_TILES:
         parser.error("the diagnostic window must be within logical KV tiles 0 through 31")
     if args.pv_ready and (args.window_start, args.window_tiles) != (12, 8):
@@ -428,14 +460,16 @@ def main():
     output = args.output.resolve()
     output.mkdir(mode=0o700, parents=True, exist_ok=False)
     if args.long_forward:
-        result = capture(msprof, output / "raw" / "forward", 2, args.window_start, args.window_tiles, long_forward=True)
+        result = capture(msprof, output / "raw" / "forward", 2, args.window_start, args.window_tiles, pv_ready=args.pv_ready, long_forward=True)
         summary = {
             "case": "dynamic_65536_65536_fp16",
-            "measurement": "forward_cube_occurrence_window",
+            "measurement": "forward_pv_mte1_occurrence_window" if args.pv_ready else "forward_cube_occurrence_window",
             "first_occurrence": args.window_start,
             "occurrence_count": args.window_tiles,
             **result,
         }
+        if args.pv_ready and "phases" in result:
+            summary["pv_cube_signal_producer"] = "V"
         (output / "summary.json").write_text(json.dumps(summary, indent=2, allow_nan=False) + "\n", encoding="utf-8")
         print(result["status"])
         return int(result["status"] != "ok")
