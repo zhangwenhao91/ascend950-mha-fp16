@@ -54,8 +54,11 @@ def flash_attention_fwd(
     balance_28=False,
     balanced_cores=None,
     direct_full_q=False,
+    split_pv_head=False,
 ):
     tiling = tiling or FwdTiling()
+    if split_pv_head:
+        assert balanced_cores == 28 and head_dim == 128 and not transpose_v_in_l0
 
     # Expand config into compile-time local scalars so the hygienic T.macro
     # definitions below capture plain values, not dataclass attribute reads.
@@ -277,12 +280,22 @@ def flash_attention_fwd(
     @T.macro
     def pv(P_shared, V_shared, pv_a_l0, pv_b_l0, pv_acc_l0c, O_tmp_ub):
         T.copy(P_shared[0:BR, 0:BC], pv_a_l0)
-        if transpose_v_in_l0:
-            T.copy(V_shared[0:BC, 0:D], pv_b_l0, transpose=True)
+        if split_pv_head:
+            pv_b_hi_l0 = T.alloc_l0b((64, BC), dtype)
+            pv_hi_l0c = T.alloc_l0c((BR, 64), accum_dtype)
+            T.copy(V_shared[0:64, 0:BC], pv_b_l0)
+            T.gemm(pv_a_l0, pv_b_l0, pv_acc_l0c, transpose_B=True, clear_accum=True)
+            T.copy(V_shared[64:128, 0:BC], pv_b_hi_l0)
+            T.gemm(pv_a_l0, pv_b_hi_l0, pv_hi_l0c, transpose_B=True, clear_accum=True)
+            T.dual_copy(pv_acc_l0c, O_tmp_ub[0:ROWS, 0:64])
+            T.dual_copy(pv_hi_l0c, O_tmp_ub[0:ROWS, 64:128])
         else:
-            T.copy(V_shared[0:D, 0:BC], pv_b_l0)
-        T.gemm(pv_a_l0, pv_b_l0, pv_acc_l0c, transpose_B=True, clear_accum=True)
-        T.dual_copy(pv_acc_l0c, O_tmp_ub[0:ROWS, 0:D])
+            if transpose_v_in_l0:
+                T.copy(V_shared[0:BC, 0:D], pv_b_l0, transpose=True)
+            else:
+                T.copy(V_shared[0:D, 0:BC], pv_b_l0)
+            T.gemm(pv_a_l0, pv_b_l0, pv_acc_l0c, transpose_B=True, clear_accum=True)
+            T.dual_copy(pv_acc_l0c, O_tmp_ub[0:ROWS, 0:D])
 
     @T.macro
     def accumulate_output(O_tmp_ub, O_ub, alpha_ub):
@@ -582,9 +595,9 @@ def flash_attention_fwd(
             qk_a_l0 = T.alloc_l0a((BR, D), dtype)
             qk_b_l0 = T.alloc_l0b((BC, D), dtype)
             pv_a_l0 = T.alloc_l0a((BR, BC), dtype)
-            pv_b_l0 = T.alloc_l0b((D, BC), dtype)
+            pv_b_l0 = T.alloc_l0b((64 if split_pv_head else D, BC), dtype)
             qk_acc_l0c = T.alloc_l0c((BR, BC), accum_dtype)
-            pv_acc_l0c = T.alloc_l0c((BR, D), accum_dtype)
+            pv_acc_l0c = T.alloc_l0c((BR, 64 if split_pv_head else D), accum_dtype)
 
             S_ub = T.alloc_shared((ROWS, BC), accum_dtype)
             P_nz_ub = T.alloc_shared((ROWS + 1, BC), dtype)

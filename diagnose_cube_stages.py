@@ -32,6 +32,12 @@ LONG_FORWARD_REGIONS = {
     23: ("PV", "fix_to_cube_wait"),
     24: ("PV", "mte1_to_cube_wait"),
 }
+SPLIT_PV_REGIONS = {
+    **LONG_FORWARD_REGIONS,
+    25: ("PV_high", "mmad"),
+    26: ("PV_high", "fix_to_cube_wait"),
+    27: ("PV_high", "mte1_to_cube_wait"),
+}
 READY_REGIONS = {31: ("P", "readiness_wait"), 32: ("V", "readiness_wait")}
 LONG_READY_REGIONS = {**READY_REGIONS, 33: ("P", "l1_to_l0"), 34: ("V", "l1_to_l0")}
 MTE1_TRACK = re.compile(r"(?<![A-Z0-9])MTE1(?![A-Z0-9])")
@@ -213,10 +219,13 @@ def logical_loop_window(lines, line, start, count):
     return f"({origin + start} <= {var} && {var} < {origin + start + count})"
 
 
-def instrument(source, window_start, window_tiles, occurrence_window=False):
+def instrument(source, window_start, window_tiles, occurrence_window=False, split_pv_head=False):
     lines = source.splitlines()
     mma, sites, waits = inspect_source(lines, set(), set())
-    if len(mma) != 2 or set(sites.values()) != {"QK", "PV"}:
+    if split_pv_head:
+        from compare_mha_split_pv_head import audit_source
+        sites = audit_source(source)
+    elif len(mma) != 2 or set(sites.values()) != {"QK", "PV"}:
         raise ValueError("Expected exactly one identifiable QK and PV asc_mmad site")
     before, after = defaultdict(list), defaultdict(list)
     aic_open = next((i for i, line in enumerate(lines, 1) if line.strip().startswith("if ASC_IS_AIC")), None)
@@ -231,6 +240,8 @@ def instrument(source, window_start, window_tiles, occurrence_window=False):
 
     if occurrence_window:
         after[aic_open].extend(("    int mha_qk_visit = 0;", "    int mha_pv_visit = 0;"))
+        if split_pv_head:
+            after[aic_open].append("    int mha_pv_high_visit = 0;")
     for line, phase in sites.items():
         first_wait = line
         wait_end = line
@@ -257,14 +268,17 @@ def instrument(source, window_start, window_tiles, occurrence_window=False):
         else:
             condition = logical_loop_window(lines, line, window_start, window_tiles)
         wait_tag, mma_tag = (11, 12) if phase == "QK" else (21, 22)
-        if has_wait and occurrence_window and phase == "PV":
+        if phase == "PV_high":
+            mma_tag = 25
+        if has_wait and occurrence_window and phase != "QK":
             producers = [
                 re.match(r"asc_sync_wait\(\s*(PIPE_FIX|PIPE_MTE1)\s*,\s*PIPE_M\s*,", item.strip())
                 for item in lines[first_wait - 1 : wait_end - 1]
             ]
-            if len(producers) == 2 and all(producers) and {match[1] for match in producers} == {"PIPE_FIX", "PIPE_MTE1"}:
-                for wait_line, producer in enumerate(producers, first_wait):
-                    tag = {"PIPE_FIX": 23, "PIPE_MTE1": 24}[producer[1]]
+            for pipe, tag in zip(("PIPE_FIX", "PIPE_MTE1"), (26, 27) if phase == "PV_high" else (23, 24)):
+                matches = [index for index, producer in enumerate(producers, first_wait) if producer and producer[1] == pipe]
+                if len(matches) == 1:
+                    wait_line = matches[0]
                     before[wait_line].append(marker(wait_line, tag, condition))
                     after[wait_line].append(marker(wait_line, tag, condition, stop=True))
         elif has_wait:
@@ -283,7 +297,7 @@ def instrument(source, window_start, window_tiles, occurrence_window=False):
     return "\n".join(injected) + "\n"
 
 
-def worker(raw, buffers, window_start, window_tiles, pv_ready=False, long_forward=False):
+def worker(raw, buffers, window_start, window_tiles, pv_ready=False, long_forward=False, split_pv_head=False):
     import tilelang
     from tilelang.ascend.callback import register_ascend_postproc
     from test_mha_fp16 import compile_mha, make_inputs, torch
@@ -296,7 +310,7 @@ def worker(raw, buffers, window_start, window_tiles, pv_ready=False, long_forwar
             return source
         try:
             marked = instrument_pv_ready(source, (window_start, window_tiles) if long_forward else None) if pv_ready else instrument(
-                source, window_start, window_tiles, occurrence_window=long_forward,
+                source, window_start, window_tiles, occurrence_window=long_forward, split_pv_head=split_pv_head,
             )
         except ValueError:
             (raw / "unparsed_kernel.asc").write_text(source, encoding="utf-8")
@@ -314,6 +328,7 @@ def worker(raw, buffers, window_start, window_tiles, pv_ready=False, long_forwar
         program = flash_attention_fwd(
             T.dynamic("q_len"), T.dynamic("kv_len"), out_dtype="float32",
             return_lse=True, keep_q_in_l0=True, p_buffer_versions=2, balanced_cores=28,
+            split_pv_head=split_pv_head,
         ).with_attr("global_symbol", SYMBOL)
         kernel = tilelang.compile(
             program, out_idx=None,
@@ -339,11 +354,11 @@ def worker(raw, buffers, window_start, window_tiles, pv_ready=False, long_forwar
     torch.npu.synchronize()
 
 
-def summarize(trace, window_tiles, pv_ready=False, marked_tags=None, long_forward=False):
+def summarize(trace, window_tiles, pv_ready=False, marked_tags=None, long_forward=False, split_pv_head=False):
     if pv_ready:
         regions = LONG_READY_REGIONS if long_forward else READY_REGIONS
     else:
-        regions = LONG_FORWARD_REGIONS if long_forward else REGIONS
+        regions = SPLIT_PV_REGIONS if split_pv_head else LONG_FORWARD_REGIONS if long_forward else REGIONS
     if marked_tags is None:
         marked_tags = set(regions)
     track_pattern = MTE1_TRACK if pv_ready else CUBE_TRACK
@@ -401,7 +416,7 @@ def summarize(trace, window_tiles, pv_ready=False, marked_tags=None, long_forwar
     }
 
 
-def capture(msprof, raw, buffers, window_start, window_tiles, pv_ready=False, long_forward=False):
+def capture(msprof, raw, buffers, window_start, window_tiles, pv_ready=False, long_forward=False, split_pv_head=False):
     raw.mkdir(mode=0o700, parents=True)
     command = [
         msprof, "op", "--aic-metrics=Default,PipeTimeline", f"--kernel-name={SYMBOL}",
@@ -413,6 +428,8 @@ def capture(msprof, raw, buffers, window_start, window_tiles, pv_ready=False, lo
         command.append("--pv-ready")
     if long_forward:
         command.append("--long-forward")
+    if split_pv_head:
+        command.append("--split-pv-head")
     with (raw / "msprof.log").open("wb") as log:
         run = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, check=False)
     if (raw / "unparsed_kernel.asc").is_file():
@@ -426,10 +443,12 @@ def capture(msprof, raw, buffers, window_start, window_tiles, pv_ready=False, lo
         marked_tags = None
         if long_forward and not pv_ready:
             source = (raw / "marked_kernel.asc").read_text(encoding="utf-8")
-            marked_tags = {tag for tag in LONG_FORWARD_REGIONS if f"mark_stamp<PIPE_M>({tag | 0x400});" in source}
-            if not {12, 22} <= marked_tags:
+            regions = SPLIT_PV_REGIONS if split_pv_head else LONG_FORWARD_REGIONS
+            marked_tags = {tag for tag in regions if f"mark_stamp<PIPE_M>({tag | 0x400});" in source}
+            required = {12, 22, 25} if split_pv_head else {12, 22}
+            if not required <= marked_tags:
                 return {"status": "missing_mmad_markers"}
-        return summarize(traces[0], window_tiles, pv_ready, marked_tags, long_forward)
+        return summarize(traces[0], window_tiles, pv_ready, marked_tags, long_forward, split_pv_head)
     except (OSError, TypeError, KeyError, ValueError):
         return {"status": "invalid_trace"}
 
@@ -443,7 +462,10 @@ def main():
     parser.add_argument("--buffers", type=int, choices=(2, 3), help=argparse.SUPPRESS)
     parser.add_argument("--pv-ready", action="store_true", help="capture P2 PV operand waits on MTE1")
     parser.add_argument("--long-forward", action="store_true", help="capture a bounded QK/PV window on 64K forward")
+    parser.add_argument("--split-pv-head", action="store_true", help="profile the split PV candidate")
     args = parser.parse_args()
+    if args.split_pv_head and (not args.long_forward or args.pv_ready):
+        parser.error("--split-pv-head requires --long-forward Cube profiling")
     if args.window_start < 0 or args.window_tiles < 1 or args.window_start + args.window_tiles > KV_TILES:
         parser.error("the diagnostic window must be within logical KV tiles 0 through 31")
     if args.pv_ready and (args.window_start, args.window_tiles) != (12, 8):
@@ -451,7 +473,7 @@ def main():
     if args.worker:
         if args.buffers is None:
             parser.error("worker requires --buffers")
-        worker(args.worker, args.buffers, args.window_start, args.window_tiles, args.pv_ready, args.long_forward)
+        worker(args.worker, args.buffers, args.window_start, args.window_tiles, args.pv_ready, args.long_forward, args.split_pv_head)
         return 0
 
     msprof = shutil.which("msprof")
@@ -460,7 +482,7 @@ def main():
     output = args.output.resolve()
     output.mkdir(mode=0o700, parents=True, exist_ok=False)
     if args.long_forward:
-        result = capture(msprof, output / "raw" / "forward", 2, args.window_start, args.window_tiles, pv_ready=args.pv_ready, long_forward=True)
+        result = capture(msprof, output / "raw" / "forward", 2, args.window_start, args.window_tiles, pv_ready=args.pv_ready, long_forward=True, split_pv_head=args.split_pv_head)
         summary = {
             "case": "dynamic_65536_65536_fp16",
             "measurement": "forward_pv_mte1_occurrence_window" if args.pv_ready else "forward_cube_occurrence_window",

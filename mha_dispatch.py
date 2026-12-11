@@ -111,7 +111,7 @@ def should_partition(q_len, kv_len, cores):
     return kv_len > SHORT_KV_LIMIT and 1 < cores < q_tiles and q_tiles % cores != 0
 
 
-def compile_default_mha(dynamic, *, direct_full_q=True):
+def compile_default_mha(dynamic, *, direct_full_q=True, split_pv_head=False):
     import tilelang
     import tilelang.ascend.language as T
     import torch
@@ -140,6 +140,7 @@ def compile_default_mha(dynamic, *, direct_full_q=True):
                     q_dim, kv_dim, out_dtype="float32", return_lse=True, keep_q_in_l0=True,
                     p_buffer_versions=2, balanced_cores=partition_cores,
                     direct_full_q=direct,
+                    split_pv_head=split_pv_head and dynamic and partition_cores == 28,
                 ),
                 out_idx=None if dynamic else [3, 4],
                 pass_configs=configs,
