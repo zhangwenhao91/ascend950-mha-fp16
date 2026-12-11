@@ -14,7 +14,9 @@ from diagnose_static_overlap import debug_frames, duration, source_lines, trace_
 VARIANTS = ("resident_q_p2", "resident_q_p3")
 PHASES = ("QK", "PV", "unattributed")
 CUBE_TRACK = re.compile(r"(?<![A-Z0-9])CUBE(?![A-Z0-9])")
-CUBE_WAIT = re.compile(r"asc_sync_wait\s*\(\s*[^,]+,\s*PIPE_M\s*,")
+CUBE_WAIT = re.compile(
+    r"asc_sync_(?:wait\s*\(\s*[^,]+,\s*PIPE_M\s*,|(?:intra|inter)_wait\s*\(\s*PIPE_M\s*,)"
+)
 
 
 def operands(line):

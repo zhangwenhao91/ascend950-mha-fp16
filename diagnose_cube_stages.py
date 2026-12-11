@@ -197,7 +197,8 @@ def instrument(source, window_start, window_tiles, occurrence_window=False):
         first_wait = line
         while waits.get(first_wait - 1) == phase:
             first_wait -= 1
-        if first_wait == line or first_wait <= aic_open:
+        has_wait = aic_open < first_wait < line
+        if not has_wait and not occurrence_window:
             raise ValueError(f"No contiguous Cube dependency waits found for {phase}")
         if occurrence_window:
             counter = f"mha_{phase.lower()}_visit"
@@ -205,8 +206,10 @@ def instrument(source, window_start, window_tiles, occurrence_window=False):
         else:
             condition = logical_loop_window(lines, line, window_start, window_tiles)
         wait_tag, mma_tag = (11, 12) if phase == "QK" else (21, 22)
-        before[first_wait].append(marker(first_wait, wait_tag, condition))
-        before[line].extend((marker(line, wait_tag, condition, stop=True), marker(line, mma_tag, condition)))
+        if has_wait:
+            before[first_wait].append(marker(first_wait, wait_tag, condition))
+            before[line].append(marker(line, wait_tag, condition, stop=True))
+        before[line].append(marker(line, mma_tag, condition))
         after[line].append(marker(line, mma_tag, condition, stop=True))
         if occurrence_window:
             after[line].append(f"        ++{counter};")
@@ -275,8 +278,10 @@ def worker(raw, buffers, window_start, window_tiles, pv_ready=False, long_forwar
     torch.npu.synchronize()
 
 
-def summarize(trace, window_tiles, pv_ready=False):
+def summarize(trace, window_tiles, pv_ready=False, marked_tags=None):
     regions = READY_REGIONS if pv_ready else REGIONS
+    if marked_tags is None:
+        marked_tags = set(regions)
     track_pattern = MTE1_TRACK if pv_ready else CUBE_TRACK
     events = trace_events(trace)
     names = {
@@ -303,11 +308,11 @@ def summarize(trace, window_tiles, pv_ready=False):
 
     complete = [
         values for values in per_track.values()
-        if all(len(values[tag]) == window_tiles for tag in regions)
+        if all(len(values[tag]) == window_tiles for tag in marked_tags)
     ]
     metrics = defaultdict(dict)
     for tag, (phase, kind) in regions.items():
-        totals = [math.fsum(values[tag]) for values in complete]
+        totals = [math.fsum(values[tag]) for values in complete] if tag in marked_tags else []
         metrics[phase][kind] = {
             "regions_seen": all_track_counts[tag],
             "median_total_us_per_complete_track": round(median(totals), 6) if totals else None,
@@ -320,8 +325,11 @@ def summarize(trace, window_tiles, pv_ready=False):
             "complete_mte1_tracks": len(complete),
             "phases": metrics,
         }
+    status = "ok" if complete else "no_complete_cube_tracks"
+    if complete and marked_tags != set(regions):
+        status = "partial_dependency_attribution"
     return {
-        "status": "ok" if complete else "no_complete_cube_tracks",
+        "status": status,
         "cube_tracks_with_regions": len(per_track),
         "complete_cube_tracks": len(complete),
         "expected_regions_per_phase_window_per_track": window_tiles,
@@ -351,7 +359,13 @@ def capture(msprof, raw, buffers, window_start, window_tiles, pv_ready=False, lo
     if len(traces) != 1:
         return {"status": "missing_or_ambiguous_trace"}
     try:
-        return summarize(traces[0], window_tiles, pv_ready)
+        marked_tags = None
+        if long_forward:
+            source = (raw / "marked_kernel.asc").read_text(encoding="utf-8")
+            marked_tags = {tag for tag in REGIONS if f"mark_stamp<PIPE_M>({tag | 0x400});" in source}
+            if not {12, 22} <= marked_tags:
+                return {"status": "missing_mmad_markers"}
+        return summarize(traces[0], window_tiles, pv_ready, marked_tags)
     except (OSError, TypeError, KeyError, ValueError):
         return {"status": "invalid_trace"}
 
