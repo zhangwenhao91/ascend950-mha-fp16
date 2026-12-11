@@ -25,6 +25,13 @@ REGIONS = {
     22: ("PV", "mmad"),
 }
 KV_TILES = 32
+LONG_FORWARD_REGIONS = {
+    11: REGIONS[11],
+    12: REGIONS[12],
+    22: REGIONS[22],
+    23: ("PV", "fix_to_cube_wait"),
+    24: ("PV", "mte1_to_cube_wait"),
+}
 READY_REGIONS = {31: ("P", "readiness_wait"), 32: ("V", "readiness_wait")}
 MTE1_TRACK = re.compile(r"(?<![A-Z0-9])MTE1(?![A-Z0-9])")
 
@@ -219,7 +226,17 @@ def instrument(source, window_start, window_tiles, occurrence_window=False):
         else:
             condition = logical_loop_window(lines, line, window_start, window_tiles)
         wait_tag, mma_tag = (11, 12) if phase == "QK" else (21, 22)
-        if has_wait:
+        if has_wait and occurrence_window and phase == "PV":
+            producers = [
+                re.match(r"asc_sync_wait\(\s*(PIPE_FIX|PIPE_MTE1)\s*,\s*PIPE_M\s*,", item.strip())
+                for item in lines[first_wait - 1 : wait_end - 1]
+            ]
+            if len(producers) == 2 and all(producers) and {match[1] for match in producers} == {"PIPE_FIX", "PIPE_MTE1"}:
+                for wait_line, producer in enumerate(producers, first_wait):
+                    tag = {"PIPE_FIX": 23, "PIPE_MTE1": 24}[producer[1]]
+                    before[wait_line].append(marker(wait_line, tag, condition))
+                    after[wait_line].append(marker(wait_line, tag, condition, stop=True))
+        elif has_wait:
             before[first_wait].append(marker(first_wait, wait_tag, condition))
             before[wait_end].append(marker(wait_end, wait_tag, condition, stop=True))
         before[line].append(marker(line, mma_tag, condition))
@@ -291,8 +308,8 @@ def worker(raw, buffers, window_start, window_tiles, pv_ready=False, long_forwar
     torch.npu.synchronize()
 
 
-def summarize(trace, window_tiles, pv_ready=False, marked_tags=None):
-    regions = READY_REGIONS if pv_ready else REGIONS
+def summarize(trace, window_tiles, pv_ready=False, marked_tags=None, long_forward=False):
+    regions = READY_REGIONS if pv_ready else LONG_FORWARD_REGIONS if long_forward else REGIONS
     if marked_tags is None:
         marked_tags = set(regions)
     track_pattern = MTE1_TRACK if pv_ready else CUBE_TRACK
@@ -375,10 +392,10 @@ def capture(msprof, raw, buffers, window_start, window_tiles, pv_ready=False, lo
         marked_tags = None
         if long_forward:
             source = (raw / "marked_kernel.asc").read_text(encoding="utf-8")
-            marked_tags = {tag for tag in REGIONS if f"mark_stamp<PIPE_M>({tag | 0x400});" in source}
+            marked_tags = {tag for tag in LONG_FORWARD_REGIONS if f"mark_stamp<PIPE_M>({tag | 0x400});" in source}
             if not {12, 22} <= marked_tags:
                 return {"status": "missing_mmad_markers"}
-        return summarize(traces[0], window_tiles, pv_ready, marked_tags)
+        return summarize(traces[0], window_tiles, pv_ready, marked_tags, long_forward)
     except (OSError, TypeError, KeyError, ValueError):
         return {"status": "invalid_trace"}
 
