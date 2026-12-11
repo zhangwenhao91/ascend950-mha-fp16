@@ -175,7 +175,7 @@ def logical_loop_window(lines, line, start, count):
     return f"({origin + start} <= {var} && {var} < {origin + start + count})"
 
 
-def instrument(source, window_start, window_tiles):
+def instrument(source, window_start, window_tiles, occurrence_window=False):
     lines = source.splitlines()
     mma, sites, waits = inspect_source(lines, set(), set())
     if len(mma) != 2 or set(sites.values()) != {"QK", "PV"}:
@@ -191,17 +191,25 @@ def instrument(source, window_start, window_tiles):
         value = tag | (0xC00 if stop else 0x400)
         return f"{indent}if {condition} {{ bisheng::cce::mark_stamp<PIPE_M>({value}); }}"
 
+    if occurrence_window:
+        after[aic_open].extend(("    int mha_qk_visit = 0;", "    int mha_pv_visit = 0;"))
     for line, phase in sites.items():
         first_wait = line
         while waits.get(first_wait - 1) == phase:
             first_wait -= 1
         if first_wait == line or first_wait <= aic_open:
             raise ValueError(f"No contiguous Cube dependency waits found for {phase}")
-        condition = logical_loop_window(lines, line, window_start, window_tiles)
+        if occurrence_window:
+            counter = f"mha_{phase.lower()}_visit"
+            condition = f"({window_start} <= {counter} && {counter} < {window_start + window_tiles})"
+        else:
+            condition = logical_loop_window(lines, line, window_start, window_tiles)
         wait_tag, mma_tag = (11, 12) if phase == "QK" else (21, 22)
         before[first_wait].append(marker(first_wait, wait_tag, condition))
         before[line].extend((marker(line, wait_tag, condition, stop=True), marker(line, mma_tag, condition)))
         after[line].append(marker(line, mma_tag, condition, stop=True))
+        if occurrence_window:
+            after[line].append(f"        ++{counter};")
 
     injected = []
     for index, line in enumerate(lines, 1):
@@ -211,7 +219,7 @@ def instrument(source, window_start, window_tiles):
     return "\n".join(injected) + "\n"
 
 
-def worker(raw, buffers, window_start, window_tiles, pv_ready=False):
+def worker(raw, buffers, window_start, window_tiles, pv_ready=False, long_forward=False):
     import tilelang
     from tilelang.ascend.callback import register_ascend_postproc
     from test_mha_fp16 import compile_mha, make_inputs, torch
@@ -223,7 +231,9 @@ def worker(raw, buffers, window_start, window_tiles, pv_ready=False):
         if SYMBOL not in source:
             return source
         try:
-            marked = instrument_pv_ready(source) if pv_ready else instrument(source, window_start, window_tiles)
+            marked = instrument_pv_ready(source) if pv_ready else instrument(
+                source, window_start, window_tiles, occurrence_window=long_forward,
+            )
         except ValueError:
             (raw / "unparsed_kernel.asc").write_text(source, encoding="utf-8")
             raise
@@ -231,13 +241,35 @@ def worker(raw, buffers, window_start, window_tiles, pv_ready=False):
         return marked
 
     register_ascend_postproc(postprocess)
-    kernel = compile_mha(
-        dynamic=False, symbol=SYMBOL, keep_q_in_l0=True, p_buffer_versions=buffers,
-    )
+    if long_forward:
+        import tilelang.ascend.language as T
+        from core import flash_attention_fwd
+
+        if int(torch.npu.get_device_properties(torch.npu.current_device()).cube_core_num) != 28:
+            raise RuntimeError("64K profiling requires 28 Cube cores")
+        program = flash_attention_fwd(
+            T.dynamic("q_len"), T.dynamic("kv_len"), out_dtype="float32",
+            return_lse=True, keep_q_in_l0=True, p_buffer_versions=2, balanced_cores=28,
+        ).with_attr("global_symbol", SYMBOL)
+        kernel = tilelang.compile(
+            program, out_idx=None,
+            pass_configs={tilelang.PassConfigKey.TL_ENABLE_FAST_MATH: True},
+            compile_flags=["-fno-jump-tables"],
+        )
+    else:
+        kernel = compile_mha(
+            dynamic=False, symbol=SYMBOL, keep_q_in_l0=True, p_buffer_versions=buffers,
+        )
     if not (raw / "marked_kernel.asc").is_file():
         raise RuntimeError("Device source callback did not emit marked Cube code")
     torch.manual_seed(42)
-    inputs = make_inputs(4096, 4096)
+    length = 65536 if long_forward else 4096
+    inputs = make_inputs(length, length)
+    if long_forward:
+        rows = (length // 128 + 28 - 1) * 128
+        out = torch.empty((rows, 128), dtype=torch.float32, device=inputs[0].device)
+        lse = torch.empty((rows,), dtype=torch.float32, device=inputs[0].device)
+        inputs = (*inputs, out, lse)
     torch.npu.synchronize()
     kernel(*inputs)
     torch.npu.synchronize()
@@ -297,7 +329,7 @@ def summarize(trace, window_tiles, pv_ready=False):
     }
 
 
-def capture(msprof, raw, buffers, window_start, window_tiles, pv_ready=False):
+def capture(msprof, raw, buffers, window_start, window_tiles, pv_ready=False, long_forward=False):
     raw.mkdir(mode=0o700, parents=True)
     command = [
         msprof, "op", "--aic-metrics=Default,PipeTimeline", f"--kernel-name={SYMBOL}",
@@ -307,6 +339,8 @@ def capture(msprof, raw, buffers, window_start, window_tiles, pv_ready=False):
     ]
     if pv_ready:
         command.append("--pv-ready")
+    if long_forward:
+        command.append("--long-forward")
     with (raw / "msprof.log").open("wb") as log:
         run = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, check=False)
     if (raw / "unparsed_kernel.asc").is_file():
@@ -330,7 +364,10 @@ def main():
     parser.add_argument("--worker", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--buffers", type=int, choices=(2, 3), help=argparse.SUPPRESS)
     parser.add_argument("--pv-ready", action="store_true", help="capture P2 PV operand waits on MTE1")
+    parser.add_argument("--long-forward", action="store_true", help="capture a bounded QK/PV window on 64K forward")
     args = parser.parse_args()
+    if args.pv_ready and args.long_forward:
+        parser.error("--pv-ready and --long-forward are mutually exclusive")
     if args.window_start < 0 or args.window_tiles < 1 or args.window_start + args.window_tiles > KV_TILES:
         parser.error("the diagnostic window must be within logical KV tiles 0 through 31")
     if args.pv_ready and (args.window_start, args.window_tiles) != (12, 8):
@@ -338,7 +375,7 @@ def main():
     if args.worker:
         if args.buffers is None:
             parser.error("worker requires --buffers")
-        worker(args.worker, args.buffers, args.window_start, args.window_tiles, args.pv_ready)
+        worker(args.worker, args.buffers, args.window_start, args.window_tiles, args.pv_ready, args.long_forward)
         return 0
 
     msprof = shutil.which("msprof")
@@ -346,6 +383,18 @@ def main():
         parser.error("msprof is missing from PATH")
     output = args.output.resolve()
     output.mkdir(mode=0o700, parents=True, exist_ok=False)
+    if args.long_forward:
+        result = capture(msprof, output / "raw" / "forward", 2, args.window_start, args.window_tiles, long_forward=True)
+        summary = {
+            "case": "dynamic_65536_65536_fp16",
+            "measurement": "forward_cube_occurrence_window",
+            "first_occurrence": args.window_start,
+            "occurrence_count": args.window_tiles,
+            **result,
+        }
+        (output / "summary.json").write_text(json.dumps(summary, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+        print(result["status"])
+        return int(result["status"] != "ok")
     if args.pv_ready:
         result = capture(msprof, output / "raw" / "p2", 2, 12, 8, pv_ready=True)
         summary = {

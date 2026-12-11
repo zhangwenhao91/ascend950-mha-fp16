@@ -273,6 +273,8 @@ python compare_mha_cann.py
 
 `python compare_mha_cann.py --profile-stages` 单独跑 64K，在同一次默认路径调用中采集前向和合并的设备任务耗时。脚本根据任务名归因，并检查每次采集的任务数量。结果写入 `local-profile-cann-stages/summary.json`，原始 profiler 文件留在 `raw/`。重跑可用 `--profile-output` 指定新目录。
 
+`python diagnose_cube_stages.py --long-forward --output local-profile-cube-64k` 在 28 核上仅采集 64K 动态前向。默认在每个 Cube 轨道按各阶段的执行顺序标记第 12–19 次（从零计数），分别汇总 QK 和 PV 的 MMAD 前依赖等待及 MMAD 区间。各轨道起始的 Q/KV 位置由连续分核区间决定，因此这里比较的是每核局部执行窗口。只在四类标记都完整的 Cube 轨道上统计。插桩有额外开销，结果用于归因。摘要写入输出目录的 `summary.json`，源码和原始 trace 留在 `raw/`。
+
 ### 用 Cube 阶段标记对照 P2/P3
 
 ```bash
