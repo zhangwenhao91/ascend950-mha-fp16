@@ -38,6 +38,7 @@ SPLIT_PV_REGIONS = {
     26: ("PV_high", "fix_to_cube_wait"),
     27: ("PV_high", "mte1_to_cube_wait"),
 }
+INDEPENDENT_PV_REGIONS = {**SPLIT_PV_REGIONS, 28: ("PV", "p_to_cube_wait")}
 READY_REGIONS = {31: ("P", "readiness_wait"), 32: ("V", "readiness_wait")}
 LONG_READY_REGIONS = {**READY_REGIONS, 33: ("P", "l1_to_l0"), 34: ("V", "l1_to_l0")}
 SPLIT_LOW_READY_REGIONS = {
@@ -328,12 +329,20 @@ def instrument(source, window_start, window_tiles, occurrence_window=False, spli
         if phase == "PV_high":
             mma_tag = 25
         if has_wait and occurrence_window and phase != "QK":
-            producers = [
-                re.match(r"asc_sync_wait\(\s*(PIPE_FIX|PIPE_MTE1)\s*,\s*PIPE_M\s*,", item.strip())
-                for item in lines[first_wait - 1 : wait_end - 1]
-            ]
-            for pipe, tag in zip(("PIPE_FIX", "PIPE_MTE1"), (26, 27) if phase == "PV_high" else (23, 24)):
-                matches = [index for index, producer in enumerate(producers, first_wait) if producer and producer[1] == pipe]
+            waits_by_source = defaultdict(list)
+            for index in range(first_wait, wait_end):
+                statement = lines[index - 1].strip()
+                args = operands(statement)
+                if statement.startswith("asc_sync_wait(") and args[:2] == ["PIPE_MTE1", "PIPE_M"]:
+                    producer = "P" if independent_low_reuse and args[2] == "static_cast<event_t>(7)" else "PIPE_MTE1"
+                    waits_by_source[producer].append(index)
+                elif statement.startswith("asc_sync_wait(") and args[:2] == ["PIPE_FIX", "PIPE_M"]:
+                    waits_by_source["PIPE_FIX"].append(index)
+            regions = {"PIPE_FIX": 26, "PIPE_MTE1": 27} if phase == "PV_high" else {"PIPE_FIX": 23, "PIPE_MTE1": 24}
+            if independent_low_reuse and phase == "PV":
+                regions["P"] = 28
+            for producer, tag in regions.items():
+                matches = waits_by_source[producer]
                 if len(matches) == 1:
                     wait_line = matches[0]
                     before[wait_line].append(marker(wait_line, tag, condition))
@@ -420,11 +429,13 @@ def worker(raw, buffers, window_start, window_tiles, pv_ready=False, long_forwar
     torch.npu.synchronize()
 
 
-def summarize(trace, window_tiles, pv_ready=False, marked_tags=None, long_forward=False, split_pv_head=False):
+def summarize(trace, window_tiles, pv_ready=False, marked_tags=None, long_forward=False, split_pv_head=False, independent_low_reuse=False):
     if pv_ready and split_pv_head:
         regions = SPLIT_LOW_READY_REGIONS
     elif pv_ready:
         regions = LONG_READY_REGIONS if long_forward else READY_REGIONS
+    elif independent_low_reuse:
+        regions = INDEPENDENT_PV_REGIONS
     else:
         regions = SPLIT_PV_REGIONS if split_pv_head else LONG_FORWARD_REGIONS if long_forward else REGIONS
     if marked_tags is None:
@@ -519,12 +530,12 @@ def capture(msprof, raw, buffers, window_start, window_tiles, pv_ready=False, lo
         marked_tags = None
         if long_forward and not pv_ready:
             source = (raw / "marked_kernel.asc").read_text(encoding="utf-8")
-            regions = SPLIT_PV_REGIONS if split_pv_head else LONG_FORWARD_REGIONS
+            regions = INDEPENDENT_PV_REGIONS if independent_low_reuse else SPLIT_PV_REGIONS if split_pv_head else LONG_FORWARD_REGIONS
             marked_tags = {tag for tag in regions if f"mark_stamp<PIPE_M>({tag | 0x400});" in source}
             required = {12, 22, 25} if split_pv_head else {12, 22}
             if not required <= marked_tags:
                 return {"status": "missing_mmad_markers"}
-        return summarize(traces[0], window_tiles, pv_ready, marked_tags, long_forward, split_pv_head)
+        return summarize(traces[0], window_tiles, pv_ready, marked_tags, long_forward, split_pv_head, independent_low_reuse)
     except (OSError, TypeError, KeyError, ValueError):
         return {"status": "invalid_trace"}
 
