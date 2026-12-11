@@ -688,7 +688,13 @@ def summarize(trace, window_tiles, pv_ready=False, marked_tags=None, long_forwar
 
 def summarize_p_producer(trace, count):
     by_process = defaultdict(lambda: defaultdict(lambda: defaultdict(list)))
-    for event in trace_events(trace):
+    events = trace_events(trace)
+    names = {
+        (event.get("pid"), event.get("tid")): str(event.get("args", {}).get("name", ""))
+        for event in events
+        if event.get("ph") == "M" and event.get("name") == "thread_name"
+    }
+    for event in events:
         if event.get("ph") != "X" or event.get("name") not in (f"Region{P_SOFTMAX_TAG}", f"Region{P_TRANSFER_TAG}"):
             continue
         tag = int(event["name"][6:])
@@ -696,42 +702,77 @@ def summarize_p_producer(trace, count):
         if math.isfinite(begin) and math.isfinite(duration) and duration > 0:
             by_process[event["pid"]][tag][event["tid"]].append((begin, begin + duration))
 
+    def lane_label(pid, tid):
+        name = names.get((pid, tid), "").upper()
+        label = re.sub(r"\b(?:PIPE_V|PIPE_MTE3|VECTOR|MTE3|VEC)\b", "", name)
+        return re.sub(r"[^A-Z0-9]+", "", label)
+
     totals = defaultdict(list)
     matched = 0
-    for regions in by_process.values():
+    ambiguous = 0
+    for pid, regions in by_process.items():
         softmax_tracks = regions[P_SOFTMAX_TAG]
         transfer_tracks = regions[P_TRANSFER_TAG]
-        # Pair only unambiguous Vector/MTE3 tracks in the same trace process.
-        if len(softmax_tracks) != 1 or len(transfer_tracks) != 1:
-            continue
-        softmax = sorted(next(iter(softmax_tracks.values())))
-        transfer = sorted(next(iter(transfer_tracks.values())))
-        if len(softmax) != count or len(transfer) != count:
-            continue
-        if any(softmax_end > copy_start for (_, softmax_end), (copy_start, _) in zip(softmax, transfer)):
-            continue
-        matched += 1
-        for name, intervals in (
-            ("qk_ready_to_softmax_done", [end - start for start, end in softmax]),
-            ("softmax_done_to_ub_to_l1_start", [start - end for (_, end), (start, _) in zip(softmax, transfer)]),
-            ("ub_to_l1_start_to_ready", [end - start for start, end in transfer]),
-            ("softmax_done_to_ready", [end - softmax_end for (_, softmax_end), (_, end) in zip(softmax, transfer)]),
+        for tracks, metric in (
+            (softmax_tracks, "qk_ready_to_softmax_done"),
+            (transfer_tracks, "ub_to_l1_start_to_ready"),
         ):
-            totals[name].append(math.fsum(intervals))
+            totals[metric].extend(
+                math.fsum(end - start for start, end in intervals)
+                for intervals in tracks.values() if len(intervals) == count
+            )
+
+        for tid, softmax_intervals in softmax_tracks.items():
+            if len(softmax_intervals) != count:
+                continue
+            label = lane_label(pid, tid)
+            if len(softmax_tracks) == len(transfer_tracks) == 1:
+                candidates = list(transfer_tracks.values())
+            elif label and sum(lane_label(pid, other) == label for other in softmax_tracks) == 1:
+                candidates = [intervals for other, intervals in transfer_tracks.items() if lane_label(pid, other) == label]
+            else:
+                candidates = []
+            if len(candidates) != 1 or len(candidates[0]) != count:
+                ambiguous += 1
+                continue
+            softmax = sorted(softmax_intervals)
+            transfer = sorted(candidates[0])
+            if any(end > start for (_, end), (start, _) in zip(softmax, transfer)):
+                ambiguous += 1
+                continue
+            matched += 1
+            totals["softmax_done_to_ub_to_l1_start"].append(
+                math.fsum(start - end for (_, end), (start, _) in zip(softmax, transfer))
+            )
+            totals["softmax_done_to_ready"].append(
+                math.fsum(end - softmax_end for (_, softmax_end), (_, end) in zip(softmax, transfer))
+            )
     return {
         "status": "ok" if matched else "no_complete_p_producer_pairs",
         "processes_with_regions": len(by_process),
         "complete_producer_pairs": matched,
+        "unmatched_complete_softmax_tracks": ambiguous,
+        "track_layouts": dict(Counter(
+            f"{len(regions[P_SOFTMAX_TAG])} Vector, {len(regions[P_TRANSFER_TAG])} MTE3"
+            for regions in by_process.values()
+        )),
+        "regions_per_track": {
+            name: dict(Counter(
+                len(intervals) for regions in by_process.values() for intervals in regions[tag].values()
+            ))
+            for name, tag in (("softmax", P_SOFTMAX_TAG), ("ub_to_l1", P_TRANSFER_TAG))
+        },
         "regions_seen": {
             name: sum(len(events) for regions in by_process.values() for events in regions[tag].values())
             for name, tag in (("softmax", P_SOFTMAX_TAG), ("ub_to_l1", P_TRANSFER_TAG))
         },
         "phases": {
             name: {
-                "median_total_us_per_complete_pair": round(median(values), 6),
-                "max_total_us_per_complete_pair": round(max(values), 6),
+                "samples": len(values),
+                "median_total_us": round(median(values), 6),
+                "max_total_us": round(max(values), 6),
             }
-            for name, values in totals.items()
+            for name, values in totals.items() if values
         },
     }
 
@@ -800,7 +841,19 @@ def main():
     parser.add_argument("--independent-low-reuse", action="store_true", help="separate the low V and P reuse events")
     parser.add_argument("--p-handoff", action="store_true", help="measure P reuse, readiness, and copy on MTE1")
     parser.add_argument("--p-producer", action="store_true", help="measure P softmax and UB-to-L1 producer timing")
+    parser.add_argument("--summarize-p-producer", type=Path, help="summarize an existing capture directory without running msprof")
     args = parser.parse_args()
+    if args.summarize_p_producer:
+        original = json.loads((args.summarize_p_producer / "summary.json").read_text(encoding="utf-8"))
+        if original.get("measurement") != "forward_p_producer_occurrence_window":
+            parser.error("expected a P producer capture directory")
+        raw = args.summarize_p_producer / "raw"
+        traces = sorted(raw.rglob("trace.json")) + sorted(raw.rglob("trace.json.gz"))
+        if len(traces) != 1:
+            parser.error(f"expected one trace in the capture directory, found {len(traces)}")
+        result = summarize_p_producer(traces[0], original["occurrence_count"])
+        print(json.dumps({**original, **result}, indent=2, allow_nan=False))
+        return int(result["status"] != "ok")
     if args.p_producer and (not args.independent_low_reuse or args.pv_ready):
         parser.error("--p-producer requires --independent-low-reuse and its own capture")
     if args.p_handoff and not (args.pv_ready and args.independent_low_reuse):
