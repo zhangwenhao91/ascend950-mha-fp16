@@ -2,6 +2,8 @@
 
 from functools import lru_cache
 
+SHORT_KV_LIMIT = 256
+
 
 def merge_partials(q_len, kv_len, cores):
     import tilelang.ascend.language as T
@@ -59,7 +61,7 @@ def merge_partials(q_len, kv_len, cores):
 
 def should_partition(q_len, kv_len, cores):
     q_tiles = (q_len + 127) // 128
-    return kv_len > 256 and 1 < cores < q_tiles and q_tiles % cores != 0
+    return kv_len > SHORT_KV_LIMIT and 1 < cores < q_tiles and q_tiles % cores != 0
 
 
 def compile_default_mha(dynamic):
@@ -111,6 +113,10 @@ def compile_default_mha(dynamic):
         return cores, should_partition(q.shape[0], k.shape[0], cores)
 
     def run(q, k, v):
+        if k.shape[0] <= SHORT_KV_LIMIT:
+            forward, _ = compile_route(q.device.index, 0)
+            return forward(q, k, v)
+
         cores, partition = dispatch(q, k)
         forward, merge = compile_route(q.device.index, cores if partition else 0)
         if merge is None:
